@@ -13,9 +13,13 @@ import (
 	"business-management/internal/config"
 	"business-management/internal/database"
 	transporthttp "business-management/internal/transport/http"
+
+	"github.com/joho/godotenv"
 )
 
 func main() {
+	_ = godotenv.Load(".env", "../.env")
+
 	cfg, err := config.Load()
 	if err != nil {
 		_, _ = os.Stderr.WriteString("configuration error: " + err.Error() + "\n")

@@ -19,16 +19,16 @@ List query parameters:
 - `parent_id=<uuid>` filters children of a parent; `parent_id=root` filters top-level categories.
 - `is_active=true|false` filters by active state.
 - `sort=name|created_at|updated_at|sort_order` and `order=asc|desc`.
-
-Create example:
+  s
+  Create example:
 
 ```json
 {
-  "name": "Столы",
-  "slug": "stoly",
-  "description": "Изделия категории",
-  "is_active": true,
-  "sort_order": 10
+    "name": "Столы",
+    "slug": "stoly",
+    "description": "Изделия категории",
+    "is_active": true,
+    "sort_order": 10
 }
 ```
 
@@ -36,8 +36,8 @@ Update example:
 
 ```json
 {
-  "is_active": false,
-  "description": null
+    "is_active": false,
+    "description": null
 }
 ```
 

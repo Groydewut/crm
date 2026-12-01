@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:18
+    container_name: business_management_db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: business_management
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+
+volumes:
+  postgres_data:

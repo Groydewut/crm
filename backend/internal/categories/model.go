@@ -8,6 +8,7 @@ import (
 
 var (
 	ErrNotFound       = errors.New("category not found")
+	ErrParentNotFound = errors.New("parent category not found")
 	ErrConflict       = errors.New("category conflicts with existing data")
 	ErrInvalid        = errors.New("invalid category")
 	ErrHasProducts    = errors.New("category is used by products")

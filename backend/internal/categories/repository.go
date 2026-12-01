@@ -7,6 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"business-management/internal/database/locks"
+
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -53,7 +55,7 @@ func (r *Repository) List(ctx context.Context, f ListFilter) ([]Category, int64,
 	}
 	args = append(args, f.Limit, f.Offset)
 	query := fmt.Sprintf(`SELECT id, parent_id, name, slug, description, is_active, sort_order, created_at, updated_at
-		FROM categories WHERE %s ORDER BY %s %s, name ASC LIMIT $%d OFFSET $%d`, whereSQL, sortColumn, direction, len(args)-1, len(args))
+		FROM categories WHERE %s ORDER BY %s %s, name ASC, id ASC LIMIT $%d OFFSET $%d`, whereSQL, sortColumn, direction, len(args)-1, len(args))
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list categories: %w", err)
@@ -95,10 +97,14 @@ func (r *Repository) Create(ctx context.Context, in CreateInput) (Category, erro
 		return Category{}, fmt.Errorf("begin category creation: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	if err := locks.LockCategoryTree(ctx, tx); err != nil {
+		return Category{}, err
+	}
 	if in.ParentID != nil {
 		var parentParent *string
 		if err := tx.QueryRow(ctx, `SELECT parent_id FROM categories WHERE id=$1 FOR UPDATE`, *in.ParentID).Scan(&parentParent); errors.Is(err, pgx.ErrNoRows) {
-			return Category{}, ErrInvalid
+			return Category{}, ErrParentNotFound
 		} else if err != nil {
 			return Category{}, fmt.Errorf("lock parent category: %w", err)
 		}
@@ -141,6 +147,11 @@ func (r *Repository) Update(ctx context.Context, id string, in UpdateInput) (Cat
 		return Category{}, fmt.Errorf("begin category update: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	if err := locks.LockCategoryTree(ctx, tx); err != nil {
+		return Category{}, err
+	}
+
 	current, err := scanCategory(tx.QueryRow(ctx, `SELECT id,parent_id,name,slug,description,is_active,sort_order,created_at,updated_at FROM categories WHERE id=$1 FOR UPDATE`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Category{}, ErrNotFound
@@ -179,7 +190,7 @@ func (r *Repository) Update(ctx context.Context, id string, in UpdateInput) (Cat
 		if current.ParentID != nil {
 			var parentParent *string
 			if err := tx.QueryRow(ctx, `SELECT parent_id FROM categories WHERE id=$1 FOR UPDATE`, *current.ParentID).Scan(&parentParent); errors.Is(err, pgx.ErrNoRows) {
-				return Category{}, ErrInvalid
+				return Category{}, ErrParentNotFound
 			} else if err != nil {
 				return Category{}, err
 			}
@@ -231,6 +242,10 @@ func (r *Repository) Delete(ctx context.Context, id string) error {
 		return fmt.Errorf("begin category deletion: %w", err)
 	}
 	defer tx.Rollback(ctx)
+
+	if err := locks.LockCategoryTree(ctx, tx); err != nil {
+		return err
+	}
 	var exists bool
 	if err := tx.QueryRow(ctx, `SELECT TRUE FROM categories WHERE id=$1 FOR UPDATE`, id).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound

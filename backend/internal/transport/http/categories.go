@@ -135,6 +135,8 @@ func queryInt(raw string, fallback int) (int, error) {
 }
 func writeCategoryError(w http.ResponseWriter, err error, r *http.Request) {
 	switch {
+	case errors.Is(err, categories.ErrParentNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "parent category not found", requestIDFromContext(r.Context()))
 	case errors.Is(err, categories.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "category not found", requestIDFromContext(r.Context()))
 	case errors.Is(err, categories.ErrInvalid):

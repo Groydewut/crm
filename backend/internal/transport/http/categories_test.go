@@ -71,3 +71,24 @@ func TestListCategoriesParsesRootFilter(t *testing.T) {
 		t.Fatalf("status=%d, want %d", recorder.Code, http.StatusOK)
 	}
 }
+
+type missingParentCategoryService struct{ fakeCategoryService }
+
+func (f *missingParentCategoryService) Create(_ context.Context, _ categories.CreateInput) (categories.Category, error) {
+	return categories.Category{}, categories.ErrParentNotFound
+}
+
+func TestCreateCategoryReturnsNotFoundWhenParentDoesNotExist(t *testing.T) {
+	service := &missingParentCategoryService{}
+	mux := http.NewServeMux()
+	registerCategoryRoutes(mux, service)
+	recorder := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/api/v1/categories", strings.NewReader(`{"parent_id":"123e4567-e89b-12d3-a456-426614174000","name":"Tables","slug":"tables"}`))
+	mux.ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNotFound {
+		t.Fatalf("status=%d, want %d: %s", recorder.Code, http.StatusNotFound, recorder.Body.String())
+	}
+	if !strings.Contains(recorder.Body.String(), "parent category not found") {
+		t.Fatalf("response should identify missing parent: %s", recorder.Body.String())
+	}
+}

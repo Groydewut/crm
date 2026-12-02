@@ -217,8 +217,8 @@ func (s *Service) CreateVariant(ctx context.Context, productID string, in Create
 		return Variant{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
 	}
 	in.NameOverride = strings.TrimSpace(in.NameOverride)
-	if in.NameOverride == "" || utf8.RuneCountInString(in.NameOverride) > 200 {
-		return Variant{}, fmt.Errorf("%w: name_override must contain 1 to 200 characters", ErrInvalid)
+	if utf8.RuneCountInString(in.NameOverride) > 200 {
+		return Variant{}, fmt.Errorf("%w: name_override must not exceed 200 characters", ErrInvalid)
 	}
 	if in.PriceAdjustment == "" {
 		in.PriceAdjustment = "0"

@@ -239,7 +239,11 @@ func (r *Repository) CreateVariant(ctx context.Context, productID string, in Cre
 		return Variant{}, err
 	}
 	var variantID string
-	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,price_adjustment,is_default,is_active) VALUES($1,$2,$3,$4::text::numeric,FALSE,TRUE) RETURNING id`, productID, nextNumber, in.NameOverride, in.PriceAdjustment).Scan(&variantID); err != nil {
+	var nameOverride any
+	if in.NameOverride != "" {
+		nameOverride = in.NameOverride
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,price_adjustment,is_default,is_active) VALUES($1,$2,$3,$4::text::numeric,FALSE,TRUE) RETURNING id`, productID, nextNumber, nameOverride, in.PriceAdjustment).Scan(&variantID); err != nil {
 		return Variant{}, mapProductDBError(err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO catalog_skus(sku,variant_id) VALUES($1,$2)`, variantSKU, variantID); err != nil {
@@ -336,7 +340,15 @@ func (r *Repository) getVariant(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, productID, variantID string) (Variant, error) {
 	var v Variant
-	err := q.QueryRow(ctx, `SELECT pv.id,s.sku,pv.sku_number,COALESCE(pv.name_override,p.name),pv.name_override,pv.price_adjustment::text,pv.is_default,pv.is_active,pv.archived_at,pv.created_at,pv.updated_at
+	err := q.QueryRow(ctx, `SELECT pv.id,s.sku,pv.sku_number,
+		COALESCE(
+			(SELECT p.name || ' — ' || string_agg(po.name || ': ' || pov.value, ', ' ORDER BY po.sort_order,po.name,po.id)
+			 FROM product_variant_options pvo
+			 JOIN product_options po ON po.id=pvo.option_id
+			 JOIN product_option_values pov ON pov.id=pvo.option_value_id AND pov.option_id=po.id
+			 WHERE pvo.product_id=pv.product_id AND pvo.variant_id=pv.id),
+			pv.name_override,p.name),
+		pv.name_override,pv.price_adjustment::text,pv.is_default,pv.is_active,pv.archived_at,pv.created_at,pv.updated_at
 		FROM product_variants pv JOIN products p ON p.id=pv.product_id JOIN catalog_skus s ON s.variant_id=pv.id WHERE pv.product_id=$1 AND pv.id=$2`, productID, variantID).Scan(&v.ID, &v.SKU, &v.SKUNumber, &v.Name, &v.NameOverride, &v.PriceAdjustment, &v.IsDefault, &v.IsActive, &v.ArchivedAt, &v.CreatedAt, &v.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Variant{}, ErrVariantNotFound
@@ -372,7 +384,15 @@ func (r *Repository) getCategories(ctx context.Context, q interface {
 func (r *Repository) getVariants(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, productID string) ([]Variant, error) {
-	rows, err := q.Query(ctx, `SELECT pv.id,s.sku,pv.sku_number,COALESCE(pv.name_override,p.name),pv.name_override,pv.price_adjustment::text,pv.is_default,pv.is_active,pv.archived_at,pv.created_at,pv.updated_at
+	rows, err := q.Query(ctx, `SELECT pv.id,s.sku,pv.sku_number,
+		COALESCE(
+			(SELECT p.name || ' — ' || string_agg(po.name || ': ' || pov.value, ', ' ORDER BY po.sort_order,po.name,po.id)
+			 FROM product_variant_options pvo
+			 JOIN product_options po ON po.id=pvo.option_id
+			 JOIN product_option_values pov ON pov.id=pvo.option_value_id AND pov.option_id=po.id
+			 WHERE pvo.product_id=pv.product_id AND pvo.variant_id=pv.id),
+			pv.name_override,p.name),
+		pv.name_override,pv.price_adjustment::text,pv.is_default,pv.is_active,pv.archived_at,pv.created_at,pv.updated_at
 		FROM product_variants pv JOIN products p ON p.id=pv.product_id JOIN catalog_skus s ON s.variant_id=pv.id WHERE pv.product_id=$1 ORDER BY pv.is_default DESC,pv.sku_number`, productID)
 	if err != nil {
 		return nil, fmt.Errorf("get product variants: %w", err)

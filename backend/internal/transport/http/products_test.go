@@ -136,6 +136,21 @@ func TestCreateProductVariantReturnsCreated(t *testing.T) {
 	}
 }
 
+func TestCreateProductVariantCanOmitNameOverride(t *testing.T) {
+	service := &fakeProductService{}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/variants", strings.NewReader(`{"price_adjustment":"150.00"}`))
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusCreated {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+	if service.createdVariant.NameOverride != "" {
+		t.Fatalf("expected empty name_override, got %q", service.createdVariant.NameOverride)
+	}
+}
+
 func TestCreateProductOptionReturnsCreated(t *testing.T) {
 	service := &fakeProductService{}
 	mux := http.NewServeMux()

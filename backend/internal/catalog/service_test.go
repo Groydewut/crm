@@ -151,14 +151,6 @@ func TestCreateVariantNormalizesNameAndDefaultAdjustment(t *testing.T) {
 	}
 }
 
-func TestCreateVariantRejectsEmptyName(t *testing.T) {
-	store := &memoryStore{}
-	_, err := NewService(store).CreateVariant(context.Background(), "123e4567-e89b-12d3-a456-426614174000", CreateVariantInput{})
-	if !errors.Is(err, ErrInvalid) {
-		t.Fatalf("error=%v, want ErrInvalid", err)
-	}
-}
-
 func TestValidatePriceAdjustment(t *testing.T) {
 	valid := []string{"0", "-10", "12.50", "9999999999.99"}
 	for _, v := range valid {
@@ -241,5 +233,16 @@ func TestSetVariantOptionRejectsInvalidIDs(t *testing.T) {
 	err := NewService(store).SetVariantOption(context.Background(), "bad", "123e4567-e89b-12d3-a456-426614174000", SetVariantOptionInput{OptionID: "123e4567-e89b-12d3-a456-426614174000", ValueID: "123e4567-e89b-12d3-a456-426614174000"})
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}
+
+func TestCreateVariantAllowsGeneratedNameWithoutOverride(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CreateVariant(context.Background(), "123e4567-e89b-12d3-a456-426614174000", CreateVariantInput{})
+	if err != nil {
+		t.Fatalf("CreateVariant without name_override returned error: %v", err)
+	}
+	if store.variantInput.NameOverride != "" {
+		t.Fatalf("name_override should remain empty, got %q", store.variantInput.NameOverride)
 	}
 }

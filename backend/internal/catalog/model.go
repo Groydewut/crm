@@ -15,6 +15,7 @@ var (
 	ErrVariantNotFound     = errors.New("product variant not found")
 	ErrOptionNotFound      = errors.New("product option not found")
 	ErrOptionValueNotFound = errors.New("product option value not found")
+	ErrPublicationBlocked  = errors.New("product publication is blocked")
 )
 
 type Product struct {
@@ -182,3 +183,19 @@ type SetVariantOptionInput struct {
 	OptionID string `json:"option_id"`
 	ValueID  string `json:"value_id"`
 }
+
+// PublicationIssue describes a required characteristic missing from an active variant.
+type PublicationIssue struct {
+	VariantID  string `json:"variant_id"`
+	VariantSKU string `json:"variant_sku"`
+	OptionID   string `json:"option_id"`
+	OptionName string `json:"option_name"`
+}
+
+// PublicationBlockedError contains the required characteristics that prevent publication.
+type PublicationBlockedError struct {
+	Issues []PublicationIssue `json:"issues"`
+}
+
+func (e *PublicationBlockedError) Error() string        { return ErrPublicationBlocked.Error() }
+func (e *PublicationBlockedError) Is(target error) bool { return target == ErrPublicationBlocked }

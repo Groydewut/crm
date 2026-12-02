@@ -336,6 +336,118 @@ func (r *Repository) ArchiveVariant(ctx context.Context, productID, variantID st
 	return nil
 }
 
+// CheckPublication returns every required characteristic that is missing from an active variant.
+func (r *Repository) CheckPublication(ctx context.Context, productID string) ([]PublicationIssue, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check product before publication validation: %w", err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	return listPublicationIssues(ctx, r.pool, productID)
+}
+
+// Publish changes draft to published only when all required characteristics are assigned.
+func (r *Repository) Publish(ctx context.Context, productID string) (Product, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Product{}, fmt.Errorf("begin product publication: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var status string
+	err = tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Product{}, ErrNotFound
+	}
+	if err != nil {
+		return Product{}, fmt.Errorf("lock product for publication: %w", err)
+	}
+	if status == "archived" {
+		return Product{}, fmt.Errorf("%w: archived products cannot be published", ErrConflict)
+	}
+	issues, err := listPublicationIssues(ctx, tx, productID)
+	if err != nil {
+		return Product{}, err
+	}
+	if len(issues) > 0 {
+		return Product{}, &PublicationBlockedError{Issues: issues}
+	}
+	if status != "published" {
+		if _, err := tx.Exec(ctx, `UPDATE products SET status='published' WHERE id=$1`, productID); err != nil {
+			return Product{}, mapProductDBError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Product{}, fmt.Errorf("commit product publication: %w", mapProductDBError(err))
+	}
+	return r.Get(ctx, productID)
+}
+
+type publicationQueryer interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+type publicationTxQueryer interface {
+	publicationQueryer
+	QueryRow(context.Context, string, ...any) pgx.Row
+}
+
+func ensurePublishedProductValid(ctx context.Context, q publicationTxQueryer, productID string) error {
+	var status string
+	if err := q.QueryRow(ctx, `SELECT status FROM products WHERE id=$1`, productID).Scan(&status); err != nil {
+		return fmt.Errorf("read product status during publication guard: %w", err)
+	}
+	if status != "published" {
+		return nil
+	}
+	issues, err := listPublicationIssues(ctx, q, productID)
+	if err != nil {
+		return err
+	}
+	if len(issues) > 0 {
+		return &PublicationBlockedError{Issues: issues}
+	}
+	return nil
+}
+
+func listPublicationIssues(ctx context.Context, q publicationQueryer, productID string) ([]PublicationIssue, error) {
+	rows, err := q.Query(ctx, `
+		SELECT pv.id, variant_sku.sku, po.id, po.name
+		FROM product_variants pv
+		JOIN catalog_skus variant_sku ON variant_sku.variant_id=pv.id
+		JOIN product_options po ON po.product_id=pv.product_id
+		  AND po.is_active=TRUE AND po.archived_at IS NULL AND po.is_required=TRUE
+		LEFT JOIN product_variant_options pvo ON pvo.product_id=pv.product_id
+		  AND pvo.variant_id=pv.id AND pvo.option_id=po.id
+		LEFT JOIN product_option_values pov ON pov.id=pvo.option_value_id
+		  AND pov.option_id=po.id AND pov.is_active=TRUE AND pov.archived_at IS NULL
+		WHERE pv.product_id=$1 AND pv.is_active=TRUE AND pv.archived_at IS NULL
+		  AND pov.id IS NULL
+		ORDER BY pv.sku_number, po.sort_order, po.name, po.id`, productID)
+	if err != nil {
+		return nil, fmt.Errorf("query missing required product characteristics: %w", err)
+	}
+	defer rows.Close()
+	issues := make([]PublicationIssue, 0)
+	for rows.Next() {
+		var issue PublicationIssue
+		if err := rows.Scan(&issue.VariantID, &issue.VariantSKU, &issue.OptionID, &issue.OptionName); err != nil {
+			return nil, fmt.Errorf("scan publication issue: %w", err)
+		}
+		issues = append(issues, issue)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate publication issues: %w", err)
+	}
+	return issues, nil
+}
+
 func (r *Repository) getVariant(ctx context.Context, q interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, productID, variantID string) (Variant, error) {
@@ -557,6 +669,9 @@ func (r *Repository) UpdateOption(ctx context.Context, productID, optionID strin
 	if err != nil {
 		return ProductOption{}, mapOptionDBError(err)
 	}
+	if err = ensurePublishedProductValid(ctx, tx, productID); err != nil {
+		return ProductOption{}, err
+	}
 	if err = tx.Commit(ctx); err != nil {
 		return ProductOption{}, mapOptionDBError(err)
 	}
@@ -708,6 +823,9 @@ func (r *Repository) ArchiveOptionValue(ctx context.Context, productID, optionID
 	}
 	if _, err = tx.Exec(ctx, `UPDATE product_option_values SET is_active=FALSE,archived_at=NOW() WHERE option_id=$1 AND id=$2`, optionID, valueID); err != nil {
 		return mapOptionDBError(err)
+	}
+	if err = ensurePublishedProductValid(ctx, tx, productID); err != nil {
+		return err
 	}
 	if err = tx.Commit(ctx); err != nil {
 		return mapOptionDBError(err)
@@ -899,6 +1017,9 @@ func (r *Repository) RemoveVariantOption(ctx context.Context, productID, variant
 	}
 	if result.RowsAffected() == 0 {
 		return fmt.Errorf("%w: characteristic is not assigned to this variant", ErrConflict)
+	}
+	if err := ensurePublishedProductValid(ctx, tx, productID); err != nil {
+		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit variant option removal: %w", mapOptionDBError(err))

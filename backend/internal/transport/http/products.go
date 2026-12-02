@@ -30,6 +30,8 @@ type productService interface {
 	ListVariantOptions(context.Context, string, string) ([]catalog.VariantOption, error)
 	SetVariantOption(context.Context, string, string, catalog.SetVariantOptionInput) error
 	RemoveVariantOption(context.Context, string, string, string) error
+	CheckPublication(context.Context, string) ([]catalog.PublicationIssue, error)
+	Publish(context.Context, string) (catalog.Product, error)
 }
 
 func registerProductRoutes(mux *http.ServeMux, service productService) {
@@ -37,6 +39,8 @@ func registerProductRoutes(mux *http.ServeMux, service productService) {
 	mux.HandleFunc("POST /api/v1/products", func(w http.ResponseWriter, r *http.Request) { createProduct(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}", func(w http.ResponseWriter, r *http.Request) { getProduct(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}", func(w http.ResponseWriter, r *http.Request) { updateProduct(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/publication-check", func(w http.ResponseWriter, r *http.Request) { checkProductPublication(w, r, service) })
+	mux.HandleFunc("POST /api/v1/products/{id}/publish", func(w http.ResponseWriter, r *http.Request) { publishProduct(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { listProductVariants(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { createProductVariant(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { updateProductVariant(w, r, service) })
@@ -117,6 +121,24 @@ func updateProduct(w http.ResponseWriter, r *http.Request, s productService) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": item})
 }
 
+func checkProductPublication(w http.ResponseWriter, r *http.Request, s productService) {
+	issues, err := s.CheckPublication(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": map[string]any{"ready": len(issues) == 0, "issues": issues}})
+}
+
+func publishProduct(w http.ResponseWriter, r *http.Request, s productService) {
+	item, err := s.Publish(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+
 func listProductVariants(w http.ResponseWriter, r *http.Request, s productService) {
 	items, err := s.ListVariants(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -163,6 +185,15 @@ func archiveProductVariant(w http.ResponseWriter, r *http.Request, s productServ
 }
 
 func writeProductError(w http.ResponseWriter, err error, r *http.Request) {
+	var blocked *catalog.PublicationBlockedError
+	if errors.As(err, &blocked) {
+		payload := map[string]any{"error": map[string]any{"code": "publication_blocked", "message": err.Error(), "issues": blocked.Issues}}
+		if requestID := requestIDFromContext(r.Context()); requestID != "" {
+			payload["request_id"] = requestID
+		}
+		writeJSON(w, http.StatusConflict, payload)
+		return
+	}
 	switch {
 	case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrVariantNotFound), errors.Is(err, catalog.ErrCategoryNotFound), errors.Is(err, catalog.ErrOptionNotFound), errors.Is(err, catalog.ErrOptionValueNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error(), requestIDFromContext(r.Context()))

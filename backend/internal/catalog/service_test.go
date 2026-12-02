@@ -8,15 +8,17 @@ import (
 )
 
 type memoryStore struct {
-	created          CreateInput
-	updated          UpdateInput
-	items            []Product
-	total            int64
-	variantInput     CreateVariantInput
-	variantUpdate    UpdateVariantInput
-	optionInput      CreateOptionInput
-	optionValueInput CreateOptionValueInput
-	archived         bool
+	created           CreateInput
+	updated           UpdateInput
+	items             []Product
+	total             int64
+	variantInput      CreateVariantInput
+	variantUpdate     UpdateVariantInput
+	optionInput       CreateOptionInput
+	optionValueInput  CreateOptionValueInput
+	archived          bool
+	publicationIssues []PublicationIssue
+	published         Product
 }
 
 func (m *memoryStore) List(_ context.Context, f ListFilter) ([]Product, int64, error) {
@@ -74,6 +76,13 @@ func (m *memoryStore) SetVariantOption(context.Context, string, string, SetVaria
 	return nil
 }
 func (m *memoryStore) RemoveVariantOption(context.Context, string, string, string) error { return nil }
+func (m *memoryStore) CheckPublication(context.Context, string) ([]PublicationIssue, error) {
+	return m.publicationIssues, nil
+}
+func (m *memoryStore) Publish(_ context.Context, id string) (Product, error) {
+	m.published = Product{ID: id, Status: "published"}
+	return m.published, nil
+}
 
 func TestCreateNormalizesAndPassesValidInput(t *testing.T) {
 	store := &memoryStore{}
@@ -244,5 +253,25 @@ func TestCreateVariantAllowsGeneratedNameWithoutOverride(t *testing.T) {
 	}
 	if store.variantInput.NameOverride != "" {
 		t.Fatalf("name_override should remain empty, got %q", store.variantInput.NameOverride)
+	}
+}
+
+func TestCheckPublicationRejectsInvalidProductID(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CheckPublication(context.Background(), "invalid")
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}
+
+func TestPublishPassesValidProductIDToStore(t *testing.T) {
+	store := &memoryStore{}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	product, err := NewService(store).Publish(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if product.ID != id || product.Status != "published" {
+		t.Fatalf("unexpected product: %+v", product)
 	}
 }

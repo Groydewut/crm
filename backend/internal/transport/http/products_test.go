@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,11 +12,14 @@ import (
 )
 
 type fakeProductService struct {
-	created         catalog.CreateInput
-	updated         catalog.UpdateInput
-	createdVariant  catalog.CreateVariantInput
-	updatedVariant  catalog.UpdateVariantInput
-	archivedVariant bool
+	created           catalog.CreateInput
+	updated           catalog.UpdateInput
+	createdVariant    catalog.CreateVariantInput
+	updatedVariant    catalog.UpdateVariantInput
+	archivedVariant   bool
+	publicationIssues []catalog.PublicationIssue
+	published         bool
+	publishErr        error
 }
 
 func (f *fakeProductService) List(_ context.Context, filter catalog.ListFilter) (catalog.ListResult, error) {
@@ -80,6 +84,16 @@ func (f *fakeProductService) SetVariantOption(context.Context, string, string, c
 }
 func (f *fakeProductService) RemoveVariantOption(context.Context, string, string, string) error {
 	return nil
+}
+func (f *fakeProductService) CheckPublication(context.Context, string) ([]catalog.PublicationIssue, error) {
+	return f.publicationIssues, nil
+}
+func (f *fakeProductService) Publish(_ context.Context, id string) (catalog.Product, error) {
+	if f.publishErr != nil {
+		return catalog.Product{}, f.publishErr
+	}
+	f.published = true
+	return catalog.Product{ID: id, Status: "published"}, nil
 }
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
@@ -171,5 +185,48 @@ func TestPutVariantOptionReturnsNoContent(t *testing.T) {
 	mux.ServeHTTP(r, req)
 	if r.Code != http.StatusNoContent {
 		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestPublicationCheckReturnsMissingRequiredOptions(t *testing.T) {
+	service := &fakeProductService{publicationIssues: []catalog.PublicationIssue{{VariantSKU: "SKU-V01", OptionName: "Материал"}}}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/publication-check", nil)
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), `"ready":false`) || !strings.Contains(r.Body.String(), `"option_name":"Материал"`) {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestPublishProductReturnsPublishedProduct(t *testing.T) {
+	service := &fakeProductService{}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/publish", nil)
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusOK || !service.published || !strings.Contains(r.Body.String(), `"status":"published"`) {
+		t.Fatalf("status=%d, published=%v, body=%s", r.Code, service.published, r.Body.String())
+	}
+}
+
+func TestPublishProductReturnsConflictWithMissingOptions(t *testing.T) {
+	service := &fakeProductService{publishErr: &catalog.PublicationBlockedError{Issues: []catalog.PublicationIssue{{VariantSKU: "SKU-V01", OptionName: "Материал"}}}}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/publish", nil)
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), `"code":"publication_blocked"`) || !strings.Contains(r.Body.String(), `"option_name":"Материал"`) {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestPublicationBlockedErrorMatchesSentinel(t *testing.T) {
+	err := &catalog.PublicationBlockedError{}
+	if !errors.Is(err, catalog.ErrPublicationBlocked) {
+		t.Fatal("PublicationBlockedError must match ErrPublicationBlocked")
 	}
 }

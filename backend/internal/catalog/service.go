@@ -35,11 +35,27 @@ type Store interface {
 	ListVariantOptions(context.Context, string, string) ([]VariantOption, error)
 	SetVariantOption(context.Context, string, string, SetVariantOptionInput) error
 	RemoveVariantOption(context.Context, string, string, string) error
+	CheckPublication(context.Context, string) ([]PublicationIssue, error)
+	Publish(context.Context, string) (Product, error)
 }
 
 type Service struct{ store Store }
 
 func NewService(store Store) *Service { return &Service{store: store} }
+
+func (s *Service) CheckPublication(ctx context.Context, productID string) ([]PublicationIssue, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return nil, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.CheckPublication(ctx, productID)
+}
+
+func (s *Service) Publish(ctx context.Context, productID string) (Product, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return Product{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.Publish(ctx, productID)
+}
 
 func (s *Service) List(ctx context.Context, f ListFilter) (ListResult, error) {
 	if f.Limit == 0 {

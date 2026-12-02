@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	stdhttp "net/http"
 
+	"business-management/internal/catalog"
 	"business-management/internal/categories"
 	"business-management/internal/config"
 
@@ -17,6 +18,9 @@ func NewHandler(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool) stdh
 	categoryRepo := categories.NewRepository(pool)
 	categorySvc := categories.NewService(categoryRepo)
 	registerCategoryRoutes(mux, categorySvc)
+	productRepo := catalog.NewRepository(pool)
+	productSvc := catalog.NewService(productRepo)
+	registerProductRoutes(mux, productSvc)
 
 	var handler stdhttp.Handler = mux
 	handler = securityHeaders(handler)

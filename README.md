@@ -1,75 +1,48 @@
-# Backend foundation — business_management
+# Система управления бизнесом
 
-This package is an additive backend foundation for the existing `business_management` repository. It does not replace the existing SQL migrations or frontend.
+Backend проекта реализуется на Go как модульный монолит с PostgreSQL и REST API. Текущий этап — базовый модуль каталога.
 
-## Included
+## Состав репозитория
 
-- Go HTTP API entry point with graceful shutdown.
-- Environment-based configuration with validation.
-- PostgreSQL connection pool using `pgx/v5` and startup connectivity check.
-- Standard-library HTTP routing and middleware: request ID, panic recovery, structured access logs, security headers and configurable CORS.
-- Liveness and readiness endpoints.
-- Initial unit tests.
-- Multi-stage Dockerfile.
+- `backend/cmd/api` — точка входа HTTP API и graceful shutdown.
+- `backend/internal/config` — конфигурация приложения.
+- `backend/internal/database` — пул PostgreSQL и общие блокировки.
+- `backend/internal/categories` — управление категориями.
+- `backend/internal/catalog` — управление товарами, SKU и чтение вариантов.
+- `backend/internal/transport/http` — HTTP-маршруты и middleware.
+- `backend/docs` — контракты HTTP API.
+- `migrations` — миграции PostgreSQL для Goose.
+- `docker-compose.yml` — локальная инфраструктура PostgreSQL.
 
-## Apply to the existing repository
+## Каталог: реализованный API
 
-Copy the contents of `backend/` from this archive into the existing `<project-root>/backend/` directory. The archive intentionally does not contain `go.mod`: preserve the module definition already in the repository. Do not overwrite existing migration files.
+- `GET /api/v1/products` — список с поиском, фильтрами и пагинацией.
+- `POST /api/v1/products` — создание товара и первого варианта в одной транзакции.
+- `GET /api/v1/products/{id}` — карточка товара с категориями и вариантами.
+- `PATCH /api/v1/products/{id}` — изменение базовых полей товара.
 
-## Local setup
+Подробный контракт: [`backend/docs/products-api.md`](backend/docs/products-api.md).
 
-1. Copy `.env.example` to `.env` and set `DATABASE_URL` to the PostgreSQL instance created by the project's existing Docker Compose configuration.
-2. From `backend/`, load the environment variables into your shell (the application intentionally does not parse `.env` files itself):
+Категории реализованы отдельно; их контракт: [`backend/docs/categories-api.md`](backend/docs/categories-api.md).
 
-   ```bash
-   set -a
-   source .env
-   set +a
-   ```
+## База данных
 
-3. Add the PostgreSQL driver to the existing Go module, download dependencies and run tests:
+Миграции PostgreSQL выполняются отдельно от запуска API через Goose. Приложение не изменяет схему автоматически. Текущая схема каталога включает товары, категории, связи товаров с категориями, изображения, историю slug, варианты, реестр SKU и характеристики вариантов. Складские таблицы пока не входят в схему.
 
-   ```bash
-   go get github.com/jackc/pgx/v5@v5.7.2
-   go mod tidy
-   go test ./...
-   ```
+## Запуск
 
-4. Start the API:
+1. Подготовить `.env` на основе локальной конфигурации и задать `DATABASE_URL`.
+2. Применить миграции Goose к PostgreSQL в установленном порядке.
+3. Из каталога `backend` выполнить `go mod download` и `go test ./...`.
+4. Запустить API командой `go run ./cmd/api`.
 
-   ```bash
-   go run ./cmd/api
-   ```
+Health checks:
 
-5. Verify health endpoints:
+- `GET /health/live` — процесс отвечает на HTTP.
+- `GET /health/ready` — процесс отвечает и может подключиться к PostgreSQL.
 
-   ```bash
-   curl -i http://localhost:8080/health/live
-   curl -i http://localhost:8080/health/ready
-   ```
+Секреты и `.env` не должны попадать в архивы, Git или репозиторий.
 
-`/health/live` verifies that the process is serving HTTP. `/health/ready` also checks PostgreSQL connectivity. Neither endpoint exposes credentials or internal database errors.
+## Границы текущей реализации каталога
 
-## Environment variables
-
-| Variable | Default | Purpose |
-|---|---:|---|
-| `APP_ENV` | `development` | `development`, `test`, or `production` |
-| `HTTP_ADDR` | `:8080` | HTTP listen address |
-| `DATABASE_URL` | required | PostgreSQL connection URL |
-| `DB_MAX_CONNS` | `10` | Maximum pool connections |
-| `DB_MIN_CONNS` | `0` | Minimum pool connections |
-| `DB_MAX_CONN_LIFETIME` | `1h` | Maximum connection lifetime |
-| `DB_HEALTH_CHECK_PERIOD` | `1m` | Pool health-check interval |
-| `CORS_ALLOWED_ORIGINS` | empty | Comma-separated exact browser origins |
-
-HTTP timeout variables are also configurable; see `.env.example`.
-
-## Important implementation notes
-
-- The API uses Go's standard `net/http` router, avoiding an unnecessary router dependency at this stage.
-- The database pool is created once and shared by application modules; handlers must not open a new pool per request.
-- Startup fails fast when PostgreSQL is unavailable. This prevents the API from appearing healthy while its required database is down.
-- CORS is an allowlist, not `*`. Do not enable credentialed cross-origin requests until the authentication/session design is finalized.
-- The Dockerfile expects `go.sum` to be generated by `go mod tidy` before building the image.
-- SQL migrations are intentionally not run automatically by the API process. Schema changes remain explicit, versioned Goose migrations and should run as a separate deployment step.
+Пока не реализованы изменение категорий товара после создания, управление изображениями, полноценное управление вариантами и характеристиками, публикация и архивирование товара. Эти функции добавляются отдельными вертикальными этапами с тестами и явными правилами целостности данных.

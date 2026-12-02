@@ -1,0 +1,189 @@
+package catalog
+
+import (
+	"context"
+	"fmt"
+	"math/big"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+)
+
+var catalogUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+var pricePattern = regexp.MustCompile(`^[0-9]{1,10}(\.[0-9]{1,2})?$`)
+
+type Store interface {
+	List(context.Context, ListFilter) ([]Product, int64, error)
+	Get(context.Context, string) (Product, error)
+	Create(context.Context, CreateInput) (Product, error)
+	Update(context.Context, string, UpdateInput) (Product, error)
+}
+
+type Service struct{ store Store }
+
+func NewService(store Store) *Service { return &Service{store: store} }
+
+func (s *Service) List(ctx context.Context, f ListFilter) (ListResult, error) {
+	if f.Limit == 0 {
+		f.Limit = 20
+	}
+	if f.Limit < 1 || f.Limit > 100 {
+		return ListResult{}, fmt.Errorf("%w: per_page must be between 1 and 100", ErrInvalid)
+	}
+	if f.Offset < 0 {
+		return ListResult{}, fmt.Errorf("%w: page must be positive", ErrInvalid)
+	}
+	if utf8.RuneCountInString(f.Search) > 200 {
+		return ListResult{}, fmt.Errorf("%w: search is too long", ErrInvalid)
+	}
+	if f.Status != "" && f.Status != "draft" && f.Status != "published" && f.Status != "archived" {
+		return ListResult{}, fmt.Errorf("%w: unsupported status", ErrInvalid)
+	}
+	if f.ProductType != "" && f.ProductType != "configurable" && f.ProductType != "ready" {
+		return ListResult{}, fmt.Errorf("%w: unsupported product_type", ErrInvalid)
+	}
+	if f.Sort != "" && f.Sort != "name" && f.Sort != "created_at" && f.Sort != "updated_at" {
+		return ListResult{}, fmt.Errorf("%w: unsupported sort field", ErrInvalid)
+	}
+	if f.Order != "" && !strings.EqualFold(f.Order, "asc") && !strings.EqualFold(f.Order, "desc") {
+		return ListResult{}, fmt.Errorf("%w: order must be asc or desc", ErrInvalid)
+	}
+	items, total, err := s.store.List(ctx, f)
+	if err != nil {
+		return ListResult{}, err
+	}
+	pages := int64(0)
+	if total > 0 {
+		pages = (total + int64(f.Limit) - 1) / int64(f.Limit)
+	}
+	return ListResult{Items: items, Page: f.Offset/f.Limit + 1, PerPage: f.Limit, TotalItems: total, TotalPages: pages}, nil
+}
+
+func (s *Service) Get(ctx context.Context, id string) (Product, error) {
+	if !catalogUUIDPattern.MatchString(id) {
+		return Product{}, fmt.Errorf("%w: id must be a UUID", ErrInvalid)
+	}
+	return s.store.Get(ctx, id)
+}
+
+func (s *Service) Create(ctx context.Context, in CreateInput) (Product, error) {
+	in.SKU = strings.TrimSpace(in.SKU)
+	in.Name = strings.TrimSpace(in.Name)
+	in.Slug = strings.TrimSpace(in.Slug)
+	if !validSKU(in.SKU) || utf8.RuneCountInString(in.SKU) > 76 {
+		return Product{}, fmt.Errorf("%w: sku must contain 1 to 76 printable non-space characters", ErrInvalid)
+	}
+	if in.Name == "" || utf8.RuneCountInString(in.Name) > 200 {
+		return Product{}, fmt.Errorf("%w: name must contain 1 to 200 characters", ErrInvalid)
+	}
+	if in.Slug == "" || utf8.RuneCountInString(in.Slug) > 220 {
+		return Product{}, fmt.Errorf("%w: slug must contain 1 to 220 characters", ErrInvalid)
+	}
+	if in.ProductType != "configurable" && in.ProductType != "ready" {
+		return Product{}, fmt.Errorf("%w: product_type must be configurable or ready", ErrInvalid)
+	}
+	if in.Description != nil {
+		v := strings.TrimSpace(*in.Description)
+		if utf8.RuneCountInString(v) > 10000 {
+			return Product{}, fmt.Errorf("%w: description is too long", ErrInvalid)
+		}
+		in.Description = &v
+	}
+	if err := validatePrice(in.BasePrice); err != nil {
+		return Product{}, err
+	}
+	seen := make(map[string]struct{}, len(in.CategoryIDs))
+	for _, id := range in.CategoryIDs {
+		if !catalogUUIDPattern.MatchString(id) {
+			return Product{}, fmt.Errorf("%w: category_ids must contain UUIDs", ErrInvalid)
+		}
+		if _, ok := seen[id]; ok {
+			return Product{}, fmt.Errorf("%w: duplicate category_id", ErrInvalid)
+		}
+		seen[id] = struct{}{}
+	}
+	if in.PrimaryCategoryID != nil {
+		if !catalogUUIDPattern.MatchString(*in.PrimaryCategoryID) {
+			return Product{}, fmt.Errorf("%w: primary_category_id must be a UUID", ErrInvalid)
+		}
+		if _, ok := seen[*in.PrimaryCategoryID]; !ok {
+			return Product{}, fmt.Errorf("%w: primary_category_id must be included in category_ids", ErrInvalid)
+		}
+	}
+	if len(in.CategoryIDs) > 0 && in.PrimaryCategoryID == nil {
+		return Product{}, fmt.Errorf("%w: primary_category_id is required when categories are assigned", ErrInvalid)
+	}
+	return s.store.Create(ctx, in)
+}
+
+func (s *Service) Update(ctx context.Context, id string, in UpdateInput) (Product, error) {
+	if !catalogUUIDPattern.MatchString(id) {
+		return Product{}, fmt.Errorf("%w: id must be a UUID", ErrInvalid)
+	}
+	if in.SKU != nil {
+		v := strings.TrimSpace(*in.SKU)
+		if !validSKU(v) || utf8.RuneCountInString(v) > 76 {
+			return Product{}, fmt.Errorf("%w: sku must contain 1 to 76 printable non-space characters", ErrInvalid)
+		}
+		in.SKU = &v
+	}
+	if in.Name != nil {
+		v := strings.TrimSpace(*in.Name)
+		if v == "" || utf8.RuneCountInString(v) > 200 {
+			return Product{}, fmt.Errorf("%w: name must contain 1 to 200 characters", ErrInvalid)
+		}
+		in.Name = &v
+	}
+	if in.Slug != nil {
+		v := strings.TrimSpace(*in.Slug)
+		if v == "" || utf8.RuneCountInString(v) > 220 {
+			return Product{}, fmt.Errorf("%w: slug must contain 1 to 220 characters", ErrInvalid)
+		}
+		in.Slug = &v
+	}
+	if in.Description.Set && in.Description.Value != nil {
+		v := strings.TrimSpace(*in.Description.Value)
+		if utf8.RuneCountInString(v) > 10000 {
+			return Product{}, fmt.Errorf("%w: description is too long", ErrInvalid)
+		}
+		in.Description.Value = &v
+	}
+	if in.BasePrice.Set {
+		if err := validatePrice(in.BasePrice.Value); err != nil {
+			return Product{}, err
+		}
+	}
+	if in.SKU == nil && in.Name == nil && in.Slug == nil && !in.Description.Set && !in.BasePrice.Set {
+		return Product{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	return s.store.Update(ctx, id, in)
+}
+
+func validSKU(value string) bool {
+	if value == "" || strings.TrimSpace(value) != value {
+		return false
+	}
+	for _, r := range value {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePrice(value *string) error {
+	if value == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*value)
+	if !pricePattern.MatchString(v) {
+		return fmt.Errorf("%w: price must be a non-negative decimal with up to two decimal places", ErrInvalid)
+	}
+	r := new(big.Rat)
+	if _, ok := r.SetString(v); !ok || r.Sign() < 0 {
+		return fmt.Errorf("%w: invalid price", ErrInvalid)
+	}
+	*value = v
+	return nil
+}

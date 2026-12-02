@@ -23,6 +23,15 @@ type Store interface {
 	CreateVariant(context.Context, string, CreateVariantInput) (Variant, error)
 	UpdateVariant(context.Context, string, string, UpdateVariantInput) (Variant, error)
 	ArchiveVariant(context.Context, string, string) error
+	ListOptions(context.Context, string) ([]ProductOption, error)
+	GetOption(context.Context, string, string) (ProductOption, error)
+	CreateOption(context.Context, string, CreateOptionInput) (ProductOption, error)
+	UpdateOption(context.Context, string, string, UpdateOptionInput) (ProductOption, error)
+	ArchiveOption(context.Context, string, string) error
+	ListOptionValues(context.Context, string, string) ([]ProductOptionValue, error)
+	CreateOptionValue(context.Context, string, string, CreateOptionValueInput) (ProductOptionValue, error)
+	UpdateOptionValue(context.Context, string, string, string, UpdateOptionValueInput) (ProductOptionValue, error)
+	ArchiveOptionValue(context.Context, string, string, string) error
 }
 
 type Service struct{ store Store }
@@ -278,4 +287,107 @@ func generatedVariantSKU(productSKU string, number int) (string, error) {
 		return "", fmt.Errorf("%w: generated variant SKU exceeds 80 characters", ErrInvalid)
 	}
 	return sku, nil
+}
+
+func (s *Service) ListOptions(ctx context.Context, productID string) ([]ProductOption, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return nil, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.ListOptions(ctx, productID)
+}
+
+func (s *Service) GetOption(ctx context.Context, productID, optionID string) (ProductOption, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) {
+		return ProductOption{}, fmt.Errorf("%w: product and option ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.GetOption(ctx, productID, optionID)
+}
+
+func (s *Service) CreateOption(ctx context.Context, productID string, in CreateOptionInput) (ProductOption, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return ProductOption{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || utf8.RuneCountInString(in.Name) > 100 {
+		return ProductOption{}, fmt.Errorf("%w: name must contain 1 to 100 characters", ErrInvalid)
+	}
+	if in.SortOrder < 0 {
+		return ProductOption{}, fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	return s.store.CreateOption(ctx, productID, in)
+}
+
+func (s *Service) UpdateOption(ctx context.Context, productID, optionID string, in UpdateOptionInput) (ProductOption, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) {
+		return ProductOption{}, fmt.Errorf("%w: product and option ids must be UUIDs", ErrInvalid)
+	}
+	if in.Name != nil {
+		v := strings.TrimSpace(*in.Name)
+		if v == "" || utf8.RuneCountInString(v) > 100 {
+			return ProductOption{}, fmt.Errorf("%w: name must contain 1 to 100 characters", ErrInvalid)
+		}
+		in.Name = &v
+	}
+	if in.SortOrder != nil && *in.SortOrder < 0 {
+		return ProductOption{}, fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	if in.Name == nil && in.IsRequired == nil && in.SortOrder == nil {
+		return ProductOption{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	return s.store.UpdateOption(ctx, productID, optionID, in)
+}
+
+func (s *Service) ArchiveOption(ctx context.Context, productID, optionID string) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) {
+		return fmt.Errorf("%w: product and option ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.ArchiveOption(ctx, productID, optionID)
+}
+
+func (s *Service) ListOptionValues(ctx context.Context, productID, optionID string) ([]ProductOptionValue, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) {
+		return nil, fmt.Errorf("%w: product and option ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.ListOptionValues(ctx, productID, optionID)
+}
+
+func (s *Service) CreateOptionValue(ctx context.Context, productID, optionID string, in CreateOptionValueInput) (ProductOptionValue, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) {
+		return ProductOptionValue{}, fmt.Errorf("%w: product and option ids must be UUIDs", ErrInvalid)
+	}
+	in.Value = strings.TrimSpace(in.Value)
+	if in.Value == "" || utf8.RuneCountInString(in.Value) > 150 {
+		return ProductOptionValue{}, fmt.Errorf("%w: value must contain 1 to 150 characters", ErrInvalid)
+	}
+	if in.SortOrder < 0 {
+		return ProductOptionValue{}, fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	return s.store.CreateOptionValue(ctx, productID, optionID, in)
+}
+
+func (s *Service) UpdateOptionValue(ctx context.Context, productID, optionID, valueID string, in UpdateOptionValueInput) (ProductOptionValue, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) || !catalogUUIDPattern.MatchString(valueID) {
+		return ProductOptionValue{}, fmt.Errorf("%w: product, option and value ids must be UUIDs", ErrInvalid)
+	}
+	if in.Value != nil {
+		v := strings.TrimSpace(*in.Value)
+		if v == "" || utf8.RuneCountInString(v) > 150 {
+			return ProductOptionValue{}, fmt.Errorf("%w: value must contain 1 to 150 characters", ErrInvalid)
+		}
+		in.Value = &v
+	}
+	if in.SortOrder != nil && *in.SortOrder < 0 {
+		return ProductOptionValue{}, fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	if in.Value == nil && in.SortOrder == nil {
+		return ProductOptionValue{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	return s.store.UpdateOptionValue(ctx, productID, optionID, valueID, in)
+}
+
+func (s *Service) ArchiveOptionValue(ctx context.Context, productID, optionID, valueID string) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(optionID) || !catalogUUIDPattern.MatchString(valueID) {
+		return fmt.Errorf("%w: product, option and value ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.ArchiveOptionValue(ctx, productID, optionID, valueID)
 }

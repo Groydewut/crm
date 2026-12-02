@@ -427,3 +427,323 @@ func mapProductDBError(err error) error {
 	}
 	return fmt.Errorf("database operation: %w", err)
 }
+
+func (r *Repository) ListOptions(ctx context.Context, productID string) ([]ProductOption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check product before listing options: %w", err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := r.pool.Query(ctx, `SELECT id,product_id,name,is_required,is_active,sort_order,archived_at,created_at,updated_at FROM product_options WHERE product_id=$1 ORDER BY is_active DESC,sort_order,created_at,id`, productID)
+	if err != nil {
+		return nil, fmt.Errorf("list product options: %w", err)
+	}
+	defer rows.Close()
+	items := make([]ProductOption, 0)
+	for rows.Next() {
+		var item ProductOption
+		if err := rows.Scan(&item.ID, &item.ProductID, &item.Name, &item.IsRequired, &item.IsActive, &item.SortOrder, &item.ArchivedAt, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan product option: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate product options: %w", err)
+	}
+	for i := range items {
+		values, err := r.listOptionValues(ctx, r.pool, productID, items[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		items[i].Values = values
+	}
+	return items, nil
+}
+
+func (r *Repository) GetOption(ctx context.Context, productID, optionID string) (ProductOption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	item, err := scanProductOption(r.pool.QueryRow(ctx, `SELECT id,product_id,name,is_required,is_active,sort_order,archived_at,created_at,updated_at FROM product_options WHERE product_id=$1 AND id=$2`, productID, optionID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		var exists bool
+		if e := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); e != nil {
+			return ProductOption{}, e
+		}
+		if !exists {
+			return ProductOption{}, ErrNotFound
+		}
+		return ProductOption{}, ErrOptionNotFound
+	}
+	if err != nil {
+		return ProductOption{}, fmt.Errorf("get product option: %w", err)
+	}
+	item.Values, err = r.listOptionValues(ctx, r.pool, productID, optionID)
+	return item, err
+}
+
+func (r *Repository) CreateOption(ctx context.Context, productID string, in CreateOptionInput) (ProductOption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductOption{}, fmt.Errorf("begin option creation: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOption{}, ErrNotFound
+	} else if err != nil {
+		return ProductOption{}, fmt.Errorf("lock product for option creation: %w", err)
+	}
+	var id string
+	err = tx.QueryRow(ctx, `INSERT INTO product_options(product_id,name,is_required,sort_order) VALUES($1,$2,$3,$4) RETURNING id`, productID, in.Name, in.IsRequired, in.SortOrder).Scan(&id)
+	if err != nil {
+		return ProductOption{}, mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ProductOption{}, mapOptionDBError(err)
+	}
+	return r.GetOption(ctx, productID, id)
+}
+
+func (r *Repository) UpdateOption(ctx context.Context, productID, optionID string, in UpdateOptionInput) (ProductOption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductOption{}, fmt.Errorf("begin option update: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOption{}, ErrNotFound
+	} else if err != nil {
+		return ProductOption{}, fmt.Errorf("lock product for option update: %w", err)
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOption{}, ErrOptionNotFound
+	} else if err != nil {
+		return ProductOption{}, fmt.Errorf("lock product option: %w", err)
+	}
+	if !active {
+		return ProductOption{}, fmt.Errorf("%w: archived options cannot be edited", ErrConflict)
+	}
+	_, err = tx.Exec(ctx, `UPDATE product_options SET name=COALESCE($3,name),is_required=COALESCE($4,is_required),sort_order=COALESCE($5,sort_order) WHERE product_id=$1 AND id=$2`, productID, optionID, in.Name, in.IsRequired, in.SortOrder)
+	if err != nil {
+		return ProductOption{}, mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ProductOption{}, mapOptionDBError(err)
+	}
+	return r.GetOption(ctx, productID, optionID)
+}
+
+func (r *Repository) ArchiveOption(ctx context.Context, productID, optionID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin option archive: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product for option archive: %w", err)
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		return ErrOptionNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock option for archive: %w", err)
+	}
+	if !active {
+		return fmt.Errorf("%w: option is already archived", ErrConflict)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE product_option_values SET is_active=FALSE,archived_at=COALESCE(archived_at,NOW()) WHERE option_id=$1 AND is_active=TRUE`, optionID); err != nil {
+		return mapOptionDBError(err)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE product_options SET is_active=FALSE,is_required=FALSE,archived_at=NOW() WHERE product_id=$1 AND id=$2`, productID, optionID); err != nil {
+		return mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return mapOptionDBError(err)
+	}
+	return nil
+}
+
+func (r *Repository) ListOptionValues(ctx context.Context, productID, optionID string) ([]ProductOptionValue, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM product_options WHERE product_id=$1 AND id=$2)`, productID, optionID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check option before listing values: %w", err)
+	}
+	if !exists {
+		var productExists bool
+		if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&productExists); err != nil {
+			return nil, err
+		}
+		if !productExists {
+			return nil, ErrNotFound
+		}
+		return nil, ErrOptionNotFound
+	}
+	return r.listOptionValues(ctx, r.pool, productID, optionID)
+}
+
+func (r *Repository) CreateOptionValue(ctx context.Context, productID, optionID string, in CreateOptionValueInput) (ProductOptionValue, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("begin option value creation: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOptionValue{}, ErrNotFound
+	} else if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("lock product for option value creation: %w", err)
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOptionValue{}, ErrOptionNotFound
+	} else if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("lock option for value creation: %w", err)
+	}
+	if !active {
+		return ProductOptionValue{}, fmt.Errorf("%w: values cannot be added to archived options", ErrConflict)
+	}
+	var id string
+	if err = tx.QueryRow(ctx, `INSERT INTO product_option_values(option_id,value,sort_order) VALUES($1,$2,$3) RETURNING id`, optionID, in.Value, in.SortOrder).Scan(&id); err != nil {
+		return ProductOptionValue{}, mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ProductOptionValue{}, mapOptionDBError(err)
+	}
+	return r.getOptionValue(ctx, productID, optionID, id)
+}
+
+func (r *Repository) UpdateOptionValue(ctx context.Context, productID, optionID, valueID string, in UpdateOptionValueInput) (ProductOptionValue, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("begin option value update: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOptionValue{}, ErrNotFound
+	} else if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("lock product for option value update: %w", err)
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT po.is_active AND pov.is_active FROM product_options po JOIN product_option_values pov ON pov.option_id=po.id WHERE po.product_id=$1 AND po.id=$2 AND pov.id=$3 FOR UPDATE OF po,pov`, productID, optionID, valueID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		return ProductOptionValue{}, ErrOptionValueNotFound
+	} else if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("lock option value: %w", err)
+	}
+	if !active {
+		return ProductOptionValue{}, fmt.Errorf("%w: archived values cannot be edited", ErrConflict)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE product_option_values SET value=COALESCE($4,value),sort_order=COALESCE($5,sort_order) WHERE option_id=$2 AND id=$3 AND EXISTS(SELECT 1 FROM product_options WHERE id=$2 AND product_id=$1)`, productID, optionID, valueID, in.Value, in.SortOrder); err != nil {
+		return ProductOptionValue{}, mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return ProductOptionValue{}, mapOptionDBError(err)
+	}
+	return r.getOptionValue(ctx, productID, optionID, valueID)
+}
+
+func (r *Repository) ArchiveOptionValue(ctx context.Context, productID, optionID, valueID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin option value archive: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var exists bool
+	if err = tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&exists); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product for option value archive: %w", err)
+	}
+	var active bool
+	if err = tx.QueryRow(ctx, `SELECT pov.is_active FROM product_options po JOIN product_option_values pov ON pov.option_id=po.id WHERE po.product_id=$1 AND po.id=$2 AND pov.id=$3 FOR UPDATE OF po,pov`, productID, optionID, valueID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
+		return ErrOptionValueNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock option value for archive: %w", err)
+	}
+	if !active {
+		return fmt.Errorf("%w: option value is already archived", ErrConflict)
+	}
+	if _, err = tx.Exec(ctx, `UPDATE product_option_values SET is_active=FALSE,archived_at=NOW() WHERE option_id=$1 AND id=$2`, optionID, valueID); err != nil {
+		return mapOptionDBError(err)
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return mapOptionDBError(err)
+	}
+	return nil
+}
+
+func (r *Repository) listOptionValues(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, productID, optionID string) ([]ProductOptionValue, error) {
+	rows, err := q.Query(ctx, `SELECT pov.id,pov.option_id,pov.value,pov.is_active,pov.sort_order,pov.archived_at,pov.created_at,pov.updated_at FROM product_option_values pov JOIN product_options po ON po.id=pov.option_id WHERE po.product_id=$1 AND po.id=$2 ORDER BY pov.is_active DESC,pov.sort_order,pov.created_at,pov.id`, productID, optionID)
+	if err != nil {
+		return nil, fmt.Errorf("list option values: %w", err)
+	}
+	defer rows.Close()
+	items := make([]ProductOptionValue, 0)
+	for rows.Next() {
+		var v ProductOptionValue
+		if err := rows.Scan(&v.ID, &v.OptionID, &v.Value, &v.IsActive, &v.SortOrder, &v.ArchivedAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+			return nil, fmt.Errorf("scan option value: %w", err)
+		}
+		items = append(items, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate option values: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) getOptionValue(ctx context.Context, productID, optionID, valueID string) (ProductOptionValue, error) {
+	var v ProductOptionValue
+	err := r.pool.QueryRow(ctx, `SELECT pov.id,pov.option_id,pov.value,pov.is_active,pov.sort_order,pov.archived_at,pov.created_at,pov.updated_at FROM product_option_values pov JOIN product_options po ON po.id=pov.option_id WHERE po.product_id=$1 AND po.id=$2 AND pov.id=$3`, productID, optionID, valueID).Scan(&v.ID, &v.OptionID, &v.Value, &v.IsActive, &v.SortOrder, &v.ArchivedAt, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ProductOptionValue{}, ErrOptionValueNotFound
+	}
+	if err != nil {
+		return ProductOptionValue{}, fmt.Errorf("get option value: %w", err)
+	}
+	return v, nil
+}
+
+func scanProductOption(row pgx.Row) (ProductOption, error) {
+	var item ProductOption
+	err := row.Scan(&item.ID, &item.ProductID, &item.Name, &item.IsRequired, &item.IsActive, &item.SortOrder, &item.ArchivedAt, &item.CreatedAt, &item.UpdatedAt)
+	return item, err
+}
+
+func mapOptionDBError(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		if pgErr.Code == "23505" {
+			return fmt.Errorf("%w: option name or value already exists", ErrConflict)
+		}
+		if pgErr.Code == "23514" && (strings.Contains(pgErr.Message, "cannot be renamed") || strings.Contains(pgErr.Message, "prevent_used_option")) {
+			return fmt.Errorf("%w: a characteristic already used by a variant cannot be renamed; archive it and create a new one", ErrConflict)
+		}
+	}
+	return mapProductDBError(err)
+}

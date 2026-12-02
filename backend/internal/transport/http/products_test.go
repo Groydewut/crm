@@ -47,6 +47,31 @@ func (f *fakeProductService) ArchiveVariant(context.Context, string, string) err
 	f.archivedVariant = true
 	return nil
 }
+func (f *fakeProductService) ListOptions(context.Context, string) ([]catalog.ProductOption, error) {
+	return []catalog.ProductOption{}, nil
+}
+func (f *fakeProductService) GetOption(context.Context, string, string) (catalog.ProductOption, error) {
+	return catalog.ProductOption{}, nil
+}
+func (f *fakeProductService) CreateOption(_ context.Context, _ string, in catalog.CreateOptionInput) (catalog.ProductOption, error) {
+	return catalog.ProductOption{Name: in.Name}, nil
+}
+func (f *fakeProductService) UpdateOption(context.Context, string, string, catalog.UpdateOptionInput) (catalog.ProductOption, error) {
+	return catalog.ProductOption{}, nil
+}
+func (f *fakeProductService) ArchiveOption(context.Context, string, string) error { return nil }
+func (f *fakeProductService) ListOptionValues(context.Context, string, string) ([]catalog.ProductOptionValue, error) {
+	return []catalog.ProductOptionValue{}, nil
+}
+func (f *fakeProductService) CreateOptionValue(_ context.Context, _, _ string, in catalog.CreateOptionValueInput) (catalog.ProductOptionValue, error) {
+	return catalog.ProductOptionValue{Value: in.Value}, nil
+}
+func (f *fakeProductService) UpdateOptionValue(context.Context, string, string, string, catalog.UpdateOptionValueInput) (catalog.ProductOptionValue, error) {
+	return catalog.ProductOptionValue{}, nil
+}
+func (f *fakeProductService) ArchiveOptionValue(context.Context, string, string, string) error {
+	return nil
+}
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
 	mux := http.NewServeMux()
@@ -99,5 +124,17 @@ func TestCreateProductVariantReturnsCreated(t *testing.T) {
 	}
 	if service.createdVariant.NameOverride != "Red" {
 		t.Fatalf("input=%+v", service.createdVariant)
+	}
+}
+
+func TestCreateProductOptionReturnsCreated(t *testing.T) {
+	service := &fakeProductService{}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/options", strings.NewReader(`{"name":"Материал","is_required":true}`))
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusCreated {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
 	}
 }

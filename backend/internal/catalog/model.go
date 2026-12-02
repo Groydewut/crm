@@ -7,12 +7,14 @@ import (
 )
 
 var (
-	ErrNotFound         = errors.New("product not found")
-	ErrInvalid          = errors.New("invalid product")
-	ErrConflict         = errors.New("product conflicts with existing data")
-	ErrCategoryNotFound = errors.New("one or more categories not found")
-	ErrCategoryNotLeaf  = errors.New("products can only be assigned to leaf categories")
-	ErrVariantNotFound  = errors.New("product variant not found")
+	ErrNotFound            = errors.New("product not found")
+	ErrInvalid             = errors.New("invalid product")
+	ErrConflict            = errors.New("product conflicts with existing data")
+	ErrCategoryNotFound    = errors.New("one or more categories not found")
+	ErrCategoryNotLeaf     = errors.New("products can only be assigned to leaf categories")
+	ErrVariantNotFound     = errors.New("product variant not found")
+	ErrOptionNotFound      = errors.New("product option not found")
+	ErrOptionValueNotFound = errors.New("product option value not found")
 )
 
 type Product struct {
@@ -119,4 +121,50 @@ type UpdateVariantInput struct {
 	NameOverride    *string `json:"name_override"`
 	PriceAdjustment *string `json:"price_adjustment"`
 	IsDefault       *bool   `json:"is_default"`
+}
+
+type ProductOption struct {
+	ID         string               `json:"id"`
+	ProductID  string               `json:"product_id"`
+	Name       string               `json:"name"`
+	IsRequired bool                 `json:"is_required"`
+	IsActive   bool                 `json:"is_active"`
+	SortOrder  int                  `json:"sort_order"`
+	ArchivedAt *time.Time           `json:"archived_at"`
+	CreatedAt  time.Time            `json:"created_at"`
+	UpdatedAt  time.Time            `json:"updated_at"`
+	Values     []ProductOptionValue `json:"values,omitempty"`
+}
+
+type ProductOptionValue struct {
+	ID         string     `json:"id"`
+	OptionID   string     `json:"option_id"`
+	Value      string     `json:"value"`
+	IsActive   bool       `json:"is_active"`
+	SortOrder  int        `json:"sort_order"`
+	ArchivedAt *time.Time `json:"archived_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+type CreateOptionInput struct {
+	Name       string `json:"name"`
+	IsRequired bool   `json:"is_required"`
+	SortOrder  int    `json:"sort_order"`
+}
+
+type UpdateOptionInput struct {
+	Name       *string `json:"name"`
+	IsRequired *bool   `json:"is_required"`
+	SortOrder  *int    `json:"sort_order"`
+}
+
+type CreateOptionValueInput struct {
+	Value     string `json:"value"`
+	SortOrder int    `json:"sort_order"`
+}
+
+type UpdateOptionValueInput struct {
+	Value     *string `json:"value"`
+	SortOrder *int    `json:"sort_order"`
 }

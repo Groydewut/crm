@@ -8,13 +8,15 @@ import (
 )
 
 type memoryStore struct {
-	created       CreateInput
-	updated       UpdateInput
-	items         []Product
-	total         int64
-	variantInput  CreateVariantInput
-	variantUpdate UpdateVariantInput
-	archived      bool
+	created          CreateInput
+	updated          UpdateInput
+	items            []Product
+	total            int64
+	variantInput     CreateVariantInput
+	variantUpdate    UpdateVariantInput
+	optionInput      CreateOptionInput
+	optionValueInput CreateOptionValueInput
+	archived         bool
 }
 
 func (m *memoryStore) List(_ context.Context, f ListFilter) ([]Product, int64, error) {
@@ -42,6 +44,29 @@ func (m *memoryStore) ArchiveVariant(context.Context, string, string) error {
 	m.archived = true
 	return nil
 }
+func (m *memoryStore) ListOptions(context.Context, string) ([]ProductOption, error) { return nil, nil }
+func (m *memoryStore) GetOption(context.Context, string, string) (ProductOption, error) {
+	return ProductOption{}, nil
+}
+func (m *memoryStore) CreateOption(_ context.Context, _ string, in CreateOptionInput) (ProductOption, error) {
+	m.optionInput = in
+	return ProductOption{Name: in.Name}, nil
+}
+func (m *memoryStore) UpdateOption(context.Context, string, string, UpdateOptionInput) (ProductOption, error) {
+	return ProductOption{}, nil
+}
+func (m *memoryStore) ArchiveOption(context.Context, string, string) error { return nil }
+func (m *memoryStore) ListOptionValues(context.Context, string, string) ([]ProductOptionValue, error) {
+	return nil, nil
+}
+func (m *memoryStore) CreateOptionValue(_ context.Context, _, _ string, in CreateOptionValueInput) (ProductOptionValue, error) {
+	m.optionValueInput = in
+	return ProductOptionValue{Value: in.Value}, nil
+}
+func (m *memoryStore) UpdateOptionValue(context.Context, string, string, string, UpdateOptionValueInput) (ProductOptionValue, error) {
+	return ProductOptionValue{}, nil
+}
+func (m *memoryStore) ArchiveOptionValue(context.Context, string, string, string) error { return nil }
 
 func TestCreateNormalizesAndPassesValidInput(t *testing.T) {
 	store := &memoryStore{}
@@ -163,5 +188,43 @@ func TestGeneratedVariantSKU(t *testing.T) {
 	}
 	if _, err := generatedVariantSKU(strings.Repeat("X", 76), 100); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("expected length validation error, got %v", err)
+	}
+}
+
+func TestCreateOptionNormalizesName(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CreateOption(context.Background(), "123e4567-e89b-12d3-a456-426614174000", CreateOptionInput{Name: "  Материал  ", SortOrder: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.optionInput.Name != "Материал" {
+		t.Fatalf("name was not normalized: %q", store.optionInput.Name)
+	}
+}
+
+func TestCreateOptionRejectsNegativeSortOrder(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CreateOption(context.Background(), "123e4567-e89b-12d3-a456-426614174000", CreateOptionInput{Name: "Материал", SortOrder: -1})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}
+
+func TestCreateOptionValueRejectsEmptyValue(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CreateOptionValue(context.Background(), "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-12d3-a456-426614174001", CreateOptionValueInput{Value: "  "})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}
+
+func TestCreateOptionValueNormalizesValue(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).CreateOptionValue(context.Background(), "123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-12d3-a456-426614174001", CreateOptionValueInput{Value: "  Фанера 3 мм  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if store.optionValueInput.Value != "Фанера 3 мм" {
+		t.Fatalf("value was not normalized: %q", store.optionValueInput.Value)
 	}
 }

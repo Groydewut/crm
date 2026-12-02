@@ -18,6 +18,15 @@ type productService interface {
 	CreateVariant(context.Context, string, catalog.CreateVariantInput) (catalog.Variant, error)
 	UpdateVariant(context.Context, string, string, catalog.UpdateVariantInput) (catalog.Variant, error)
 	ArchiveVariant(context.Context, string, string) error
+	ListOptions(context.Context, string) ([]catalog.ProductOption, error)
+	GetOption(context.Context, string, string) (catalog.ProductOption, error)
+	CreateOption(context.Context, string, catalog.CreateOptionInput) (catalog.ProductOption, error)
+	UpdateOption(context.Context, string, string, catalog.UpdateOptionInput) (catalog.ProductOption, error)
+	ArchiveOption(context.Context, string, string) error
+	ListOptionValues(context.Context, string, string) ([]catalog.ProductOptionValue, error)
+	CreateOptionValue(context.Context, string, string, catalog.CreateOptionValueInput) (catalog.ProductOptionValue, error)
+	UpdateOptionValue(context.Context, string, string, string, catalog.UpdateOptionValueInput) (catalog.ProductOptionValue, error)
+	ArchiveOptionValue(context.Context, string, string, string) error
 }
 
 func registerProductRoutes(mux *http.ServeMux, service productService) {
@@ -29,6 +38,15 @@ func registerProductRoutes(mux *http.ServeMux, service productService) {
 	mux.HandleFunc("POST /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { createProductVariant(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { updateProductVariant(w, r, service) })
 	mux.HandleFunc("DELETE /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { archiveProductVariant(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/options", func(w http.ResponseWriter, r *http.Request) { listProductOptions(w, r, service) })
+	mux.HandleFunc("POST /api/v1/products/{id}/options", func(w http.ResponseWriter, r *http.Request) { createProductOption(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/options/{optionId}", func(w http.ResponseWriter, r *http.Request) { getProductOption(w, r, service) })
+	mux.HandleFunc("PATCH /api/v1/products/{id}/options/{optionId}", func(w http.ResponseWriter, r *http.Request) { updateProductOption(w, r, service) })
+	mux.HandleFunc("DELETE /api/v1/products/{id}/options/{optionId}", func(w http.ResponseWriter, r *http.Request) { archiveProductOption(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/options/{optionId}/values", func(w http.ResponseWriter, r *http.Request) { listProductOptionValues(w, r, service) })
+	mux.HandleFunc("POST /api/v1/products/{id}/options/{optionId}/values", func(w http.ResponseWriter, r *http.Request) { createProductOptionValue(w, r, service) })
+	mux.HandleFunc("PATCH /api/v1/products/{id}/options/{optionId}/values/{valueId}", func(w http.ResponseWriter, r *http.Request) { updateProductOptionValue(w, r, service) })
+	mux.HandleFunc("DELETE /api/v1/products/{id}/options/{optionId}/values/{valueId}", func(w http.ResponseWriter, r *http.Request) { archiveProductOptionValue(w, r, service) })
 }
 
 func listProducts(w http.ResponseWriter, r *http.Request, s productService) {
@@ -140,7 +158,7 @@ func archiveProductVariant(w http.ResponseWriter, r *http.Request, s productServ
 
 func writeProductError(w http.ResponseWriter, err error, r *http.Request) {
 	switch {
-	case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrVariantNotFound), errors.Is(err, catalog.ErrCategoryNotFound):
+	case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrVariantNotFound), errors.Is(err, catalog.ErrCategoryNotFound), errors.Is(err, catalog.ErrOptionNotFound), errors.Is(err, catalog.ErrOptionValueNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error(), requestIDFromContext(r.Context()))
 	case errors.Is(err, catalog.ErrInvalid):
 		writeError(w, http.StatusBadRequest, "validation_error", err.Error(), requestIDFromContext(r.Context()))
@@ -149,4 +167,95 @@ func writeProductError(w http.ResponseWriter, err error, r *http.Request) {
 	default:
 		writeError(w, http.StatusInternalServerError, "internal_server_error", "an unexpected error occurred", requestIDFromContext(r.Context()))
 	}
+}
+
+func listProductOptions(w http.ResponseWriter, r *http.Request, s productService) {
+	items, err := s.ListOptions(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+func getProductOption(w http.ResponseWriter, r *http.Request, s productService) {
+	item, err := s.GetOption(r.Context(), r.PathValue("id"), r.PathValue("optionId"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+func createProductOption(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.CreateOptionInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.CreateOption(r.Context(), r.PathValue("id"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+func updateProductOption(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.UpdateOptionInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.UpdateOption(r.Context(), r.PathValue("id"), r.PathValue("optionId"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+func archiveProductOption(w http.ResponseWriter, r *http.Request, s productService) {
+	if err := s.ArchiveOption(r.Context(), r.PathValue("id"), r.PathValue("optionId")); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func listProductOptionValues(w http.ResponseWriter, r *http.Request, s productService) {
+	items, err := s.ListOptionValues(r.Context(), r.PathValue("id"), r.PathValue("optionId"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+func createProductOptionValue(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.CreateOptionValueInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.CreateOptionValue(r.Context(), r.PathValue("id"), r.PathValue("optionId"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+func updateProductOptionValue(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.UpdateOptionValueInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.UpdateOptionValue(r.Context(), r.PathValue("id"), r.PathValue("optionId"), r.PathValue("valueId"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+func archiveProductOptionValue(w http.ResponseWriter, r *http.Request, s productService) {
+	if err := s.ArchiveOptionValue(r.Context(), r.PathValue("id"), r.PathValue("optionId"), r.PathValue("valueId")); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }

@@ -11,8 +11,11 @@ import (
 )
 
 type fakeProductService struct {
-	created catalog.CreateInput
-	updated catalog.UpdateInput
+	created         catalog.CreateInput
+	updated         catalog.UpdateInput
+	createdVariant  catalog.CreateVariantInput
+	updatedVariant  catalog.UpdateVariantInput
+	archivedVariant bool
 }
 
 func (f *fakeProductService) List(_ context.Context, filter catalog.ListFilter) (catalog.ListResult, error) {
@@ -28,6 +31,21 @@ func (f *fakeProductService) Create(_ context.Context, in catalog.CreateInput) (
 func (f *fakeProductService) Update(_ context.Context, id string, in catalog.UpdateInput) (catalog.Product, error) {
 	f.updated = in
 	return catalog.Product{ID: id}, nil
+}
+func (f *fakeProductService) ListVariants(context.Context, string) ([]catalog.Variant, error) {
+	return []catalog.Variant{}, nil
+}
+func (f *fakeProductService) CreateVariant(_ context.Context, _ string, in catalog.CreateVariantInput) (catalog.Variant, error) {
+	f.createdVariant = in
+	return catalog.Variant{}, nil
+}
+func (f *fakeProductService) UpdateVariant(_ context.Context, _, _ string, in catalog.UpdateVariantInput) (catalog.Variant, error) {
+	f.updatedVariant = in
+	return catalog.Variant{}, nil
+}
+func (f *fakeProductService) ArchiveVariant(context.Context, string, string) error {
+	f.archivedVariant = true
+	return nil
 }
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
@@ -66,5 +84,20 @@ func TestPatchProductPreservesExplicitNull(t *testing.T) {
 	}
 	if !service.updated.Description.Set || !service.updated.BasePrice.Set {
 		t.Fatal("explicit null fields were not preserved")
+	}
+}
+
+func TestCreateProductVariantReturnsCreated(t *testing.T) {
+	service := &fakeProductService{}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/variants", strings.NewReader(`{"name_override":"Red"}`))
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusCreated {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+	if service.createdVariant.NameOverride != "Red" {
+		t.Fatalf("input=%+v", service.createdVariant)
 	}
 }

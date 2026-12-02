@@ -12,6 +12,7 @@ var (
 	ErrConflict         = errors.New("product conflicts with existing data")
 	ErrCategoryNotFound = errors.New("one or more categories not found")
 	ErrCategoryNotLeaf  = errors.New("products can only be assigned to leaf categories")
+	ErrVariantNotFound  = errors.New("product variant not found")
 )
 
 type Product struct {
@@ -104,4 +105,18 @@ type ListResult struct {
 	PerPage    int       `json:"per_page"`
 	TotalItems int64     `json:"total_items"`
 	TotalPages int64     `json:"total_pages"`
+}
+
+// CreateVariantInput describes a new product variant. SKU is generated from the product SKU.
+type CreateVariantInput struct {
+	NameOverride    string `json:"name_override"`
+	PriceAdjustment string `json:"price_adjustment"`
+}
+
+// UpdateVariantInput contains only fields that may be changed after creation.
+type UpdateVariantInput struct {
+	SKU             *string `json:"sku"`
+	NameOverride    *string `json:"name_override"`
+	PriceAdjustment *string `json:"price_adjustment"`
+	IsDefault       *bool   `json:"is_default"`
 }

@@ -201,6 +201,152 @@ func (r *Repository) Update(ctx context.Context, id string, in UpdateInput) (Pro
 	return r.Get(ctx, id)
 }
 
+func (r *Repository) ListVariants(ctx context.Context, productID string) ([]Variant, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check product before listing variants: %w", err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	return r.getVariants(ctx, r.pool, productID)
+}
+
+func (r *Repository) CreateVariant(ctx context.Context, productID string, in CreateVariantInput) (Variant, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Variant{}, fmt.Errorf("begin variant creation: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Блокировка строки товара сериализует выдачу следующего номера SKU.
+	var productSKU string
+	if err := tx.QueryRow(ctx, `SELECT s.sku FROM products p JOIN catalog_skus s ON s.product_id=p.id WHERE p.id=$1 FOR UPDATE OF p,s`, productID).Scan(&productSKU); errors.Is(err, pgx.ErrNoRows) {
+		return Variant{}, ErrNotFound
+	} else if err != nil {
+		return Variant{}, fmt.Errorf("lock product for variant creation: %w", err)
+	}
+	var nextNumber int
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(sku_number),0)+1 FROM product_variants WHERE product_id=$1`, productID).Scan(&nextNumber); err != nil {
+		return Variant{}, fmt.Errorf("get next variant SKU number: %w", err)
+	}
+	variantSKU, err := generatedVariantSKU(productSKU, nextNumber)
+	if err != nil {
+		return Variant{}, err
+	}
+	var variantID string
+	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,price_adjustment,is_default,is_active) VALUES($1,$2,$3,$4::text::numeric,FALSE,TRUE) RETURNING id`, productID, nextNumber, in.NameOverride, in.PriceAdjustment).Scan(&variantID); err != nil {
+		return Variant{}, mapProductDBError(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO catalog_skus(sku,variant_id) VALUES($1,$2)`, variantSKU, variantID); err != nil {
+		return Variant{}, mapProductDBError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Variant{}, fmt.Errorf("commit variant creation: %w", mapProductDBError(err))
+	}
+	return r.getVariant(ctx, r.pool, productID, variantID)
+}
+
+func (r *Repository) UpdateVariant(ctx context.Context, productID, variantID string, in UpdateVariantInput) (Variant, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Variant{}, fmt.Errorf("begin variant update: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	// Все операции изменения вариантов блокируют товар первой строкой.
+	// Это сериализует смену default и не допускает двух default при гонке.
+	var productExists bool
+	if err := tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&productExists); errors.Is(err, pgx.ErrNoRows) {
+		return Variant{}, ErrNotFound
+	} else if err != nil {
+		return Variant{}, fmt.Errorf("lock product before variant update: %w", err)
+	}
+	var currentSKU string
+	var active bool
+	if err := tx.QueryRow(ctx, `SELECT s.sku,pv.is_active FROM product_variants pv JOIN catalog_skus s ON s.variant_id=pv.id WHERE pv.product_id=$1 AND pv.id=$2 FOR UPDATE OF pv,s`, productID, variantID).Scan(&currentSKU, &active); errors.Is(err, pgx.ErrNoRows) {
+		return Variant{}, ErrVariantNotFound
+	} else if err != nil {
+		return Variant{}, fmt.Errorf("lock variant for update: %w", err)
+	}
+	if !active {
+		return Variant{}, fmt.Errorf("%w: archived variants cannot be edited", ErrConflict)
+	}
+	if in.IsDefault != nil && *in.IsDefault {
+		if _, err := tx.Exec(ctx, `UPDATE product_variants SET is_default=FALSE WHERE product_id=$1 AND is_default=TRUE`, productID); err != nil {
+			return Variant{}, mapProductDBError(err)
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE product_variants SET name_override=COALESCE($3,name_override),price_adjustment=COALESCE($4::text::numeric,price_adjustment),is_default=CASE WHEN $5 THEN TRUE ELSE is_default END WHERE product_id=$1 AND id=$2`, productID, variantID, in.NameOverride, nullableString(in.PriceAdjustment), in.IsDefault != nil && *in.IsDefault); err != nil {
+		return Variant{}, mapProductDBError(err)
+	}
+	if in.SKU != nil && *in.SKU != currentSKU {
+		if _, err := tx.Exec(ctx, `UPDATE catalog_skus SET sku=$2 WHERE variant_id=$1`, variantID, *in.SKU); err != nil {
+			return Variant{}, mapProductDBError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Variant{}, fmt.Errorf("commit variant update: %w", mapProductDBError(err))
+	}
+	return r.getVariant(ctx, r.pool, productID, variantID)
+}
+
+func (r *Repository) ArchiveVariant(ctx context.Context, productID, variantID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin variant archive: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	// Тот же порядок блокировок, что и при создании/изменении варианта.
+	var productExists bool
+	if err := tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&productExists); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product before variant archive: %w", err)
+	}
+	var isDefault, isActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_default,is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&isDefault, &isActive); errors.Is(err, pgx.ErrNoRows) {
+		return ErrVariantNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock variant for archive: %w", err)
+	}
+	if !isActive {
+		return fmt.Errorf("%w: variant is already archived", ErrConflict)
+	}
+	if isDefault {
+		return fmt.Errorf("%w: select another default variant before archiving this one", ErrConflict)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE product_variants SET is_active=FALSE,archived_at=NOW() WHERE product_id=$1 AND id=$2`, productID, variantID); err != nil {
+		return mapProductDBError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit variant archive: %w", mapProductDBError(err))
+	}
+	return nil
+}
+
+func (r *Repository) getVariant(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, productID, variantID string) (Variant, error) {
+	var v Variant
+	err := q.QueryRow(ctx, `SELECT pv.id,s.sku,pv.sku_number,COALESCE(pv.name_override,p.name),pv.name_override,pv.price_adjustment::text,pv.is_default,pv.is_active,pv.archived_at,pv.created_at,pv.updated_at
+		FROM product_variants pv JOIN products p ON p.id=pv.product_id JOIN catalog_skus s ON s.variant_id=pv.id WHERE pv.product_id=$1 AND pv.id=$2`, productID, variantID).Scan(&v.ID, &v.SKU, &v.SKUNumber, &v.Name, &v.NameOverride, &v.PriceAdjustment, &v.IsDefault, &v.IsActive, &v.ArchivedAt, &v.CreatedAt, &v.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Variant{}, ErrVariantNotFound
+	}
+	if err != nil {
+		return Variant{}, fmt.Errorf("get product variant: %w", err)
+	}
+	return v, nil
+}
+
 func (r *Repository) getCategories(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, productID string) ([]ProductCategory, error) {

@@ -12,12 +12,17 @@ import (
 
 var catalogUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var pricePattern = regexp.MustCompile(`^[0-9]{1,10}(\.[0-9]{1,2})?$`)
+var adjustmentPattern = regexp.MustCompile(`^-?[0-9]{1,10}(\.[0-9]{1,2})?$`)
 
 type Store interface {
 	List(context.Context, ListFilter) ([]Product, int64, error)
 	Get(context.Context, string) (Product, error)
 	Create(context.Context, CreateInput) (Product, error)
 	Update(context.Context, string, UpdateInput) (Product, error)
+	ListVariants(context.Context, string) ([]Variant, error)
+	CreateVariant(context.Context, string, CreateVariantInput) (Variant, error)
+	UpdateVariant(context.Context, string, string, UpdateVariantInput) (Variant, error)
+	ArchiveVariant(context.Context, string, string) error
 }
 
 type Service struct{ store Store }
@@ -186,4 +191,91 @@ func validatePrice(value *string) error {
 	}
 	*value = v
 	return nil
+}
+
+func (s *Service) ListVariants(ctx context.Context, productID string) ([]Variant, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return nil, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.ListVariants(ctx, productID)
+}
+
+func (s *Service) CreateVariant(ctx context.Context, productID string, in CreateVariantInput) (Variant, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return Variant{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	in.NameOverride = strings.TrimSpace(in.NameOverride)
+	if in.NameOverride == "" || utf8.RuneCountInString(in.NameOverride) > 200 {
+		return Variant{}, fmt.Errorf("%w: name_override must contain 1 to 200 characters", ErrInvalid)
+	}
+	if in.PriceAdjustment == "" {
+		in.PriceAdjustment = "0"
+	}
+	if err := validatePriceAdjustment(&in.PriceAdjustment); err != nil {
+		return Variant{}, err
+	}
+	return s.store.CreateVariant(ctx, productID, in)
+}
+
+func (s *Service) UpdateVariant(ctx context.Context, productID, variantID string, in UpdateVariantInput) (Variant, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(variantID) {
+		return Variant{}, fmt.Errorf("%w: product and variant ids must be UUIDs", ErrInvalid)
+	}
+	if in.SKU != nil {
+		v := strings.TrimSpace(*in.SKU)
+		if !validSKU(v) || utf8.RuneCountInString(v) > 80 {
+			return Variant{}, fmt.Errorf("%w: sku must contain 1 to 80 printable non-space characters", ErrInvalid)
+		}
+		in.SKU = &v
+	}
+	if in.NameOverride != nil {
+		v := strings.TrimSpace(*in.NameOverride)
+		if v == "" || utf8.RuneCountInString(v) > 200 {
+			return Variant{}, fmt.Errorf("%w: name_override must contain 1 to 200 characters", ErrInvalid)
+		}
+		in.NameOverride = &v
+	}
+	if in.PriceAdjustment != nil {
+		if err := validatePriceAdjustment(in.PriceAdjustment); err != nil {
+			return Variant{}, err
+		}
+	}
+	if in.IsDefault != nil && !*in.IsDefault {
+		return Variant{}, fmt.Errorf("%w: is_default can only be set to true; select another default variant instead", ErrInvalid)
+	}
+	if in.SKU == nil && in.NameOverride == nil && in.PriceAdjustment == nil && in.IsDefault == nil {
+		return Variant{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	return s.store.UpdateVariant(ctx, productID, variantID, in)
+}
+
+func (s *Service) ArchiveVariant(ctx context.Context, productID, variantID string) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(variantID) {
+		return fmt.Errorf("%w: product and variant ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.ArchiveVariant(ctx, productID, variantID)
+}
+
+func validatePriceAdjustment(value *string) error {
+	v := strings.TrimSpace(*value)
+	if !adjustmentPattern.MatchString(v) {
+		return fmt.Errorf("%w: price_adjustment must be a decimal with up to two fractional digits", ErrInvalid)
+	}
+	r := new(big.Rat)
+	if _, ok := r.SetString(v); !ok {
+		return fmt.Errorf("%w: invalid price_adjustment", ErrInvalid)
+	}
+	*value = v
+	return nil
+}
+
+func generatedVariantSKU(productSKU string, number int) (string, error) {
+	if number < 1 {
+		return "", fmt.Errorf("%w: variant SKU number must be positive", ErrInvalid)
+	}
+	sku := fmt.Sprintf("%s-V%02d", productSKU, number)
+	if utf8.RuneCountInString(sku) > 80 {
+		return "", fmt.Errorf("%w: generated variant SKU exceeds 80 characters", ErrInvalid)
+	}
+	return sku, nil
 }

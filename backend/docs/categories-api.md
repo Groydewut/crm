@@ -19,8 +19,8 @@ List query parameters:
 - `parent_id=<uuid>` filters children of a parent; `parent_id=root` filters top-level categories.
 - `is_active=true|false` filters by active state.
 - `sort=name|created_at|updated_at|sort_order` and `order=asc|desc`.
-  s
-  Create example:
+
+    Create example:
 
 ```json
 {

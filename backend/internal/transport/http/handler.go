@@ -7,6 +7,7 @@ import (
 	"business-management/internal/catalog"
 	"business-management/internal/categories"
 	"business-management/internal/config"
+	"business-management/internal/materials"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -18,6 +19,9 @@ func NewHandler(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool) stdh
 	categoryRepo := categories.NewRepository(pool)
 	categorySvc := categories.NewService(categoryRepo)
 	registerCategoryRoutes(mux, categorySvc)
+	materialsRepo := materials.NewRepository(pool)
+	materialsSvc := materials.NewService(materialsRepo)
+	registerMaterialsRoutes(mux, materialsSvc)
 	productRepo := catalog.NewRepository(pool)
 	productSvc := catalog.NewService(productRepo)
 	mediaDir := cfg.MediaDir

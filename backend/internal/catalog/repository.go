@@ -515,7 +515,11 @@ func (r *Repository) CreateVariant(ctx context.Context, productID string, in Cre
 	if in.NameOverride != "" {
 		nameOverride = in.NameOverride
 	}
-	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,price_adjustment,is_default,is_active) VALUES($1,$2,$3,$4::text::numeric,FALSE,TRUE) RETURNING id`, productID, nextNumber, nameOverride, in.PriceAdjustment).Scan(&variantID); err != nil {
+	priceAdjustment := in.PriceAdjustment
+	if priceAdjustment == "" {
+		priceAdjustment = "0"
+	}
+	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,price_adjustment,is_default,is_active) VALUES($1,$2,$3,$4::text::numeric,FALSE,TRUE) RETURNING id`, productID, nextNumber, nameOverride, priceAdjustment).Scan(&variantID); err != nil {
 		return Variant{}, mapProductDBError(err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO catalog_skus(sku,variant_id) VALUES($1,$2)`, variantSKU, variantID); err != nil {

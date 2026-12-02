@@ -91,6 +91,10 @@ func (r *Repository) Get(ctx context.Context, id string) (Product, error) {
 	if err != nil {
 		return Product{}, err
 	}
+	p.Images, err = r.ListImages(ctx, id)
+	if err != nil {
+		return Product{}, err
+	}
 	return p, nil
 }
 
@@ -108,7 +112,7 @@ func (r *Repository) Create(ctx context.Context, in CreateInput) (Product, error
 		}
 		for _, categoryID := range in.CategoryIDs {
 			var exists, hasChildren bool
-			err := tx.QueryRow(ctx, `SELECT TRUE, EXISTS(SELECT 1 FROM categories child WHERE child.parent_id=c.id) FROM categories c WHERE c.id=$1 FOR SHARE`, categoryID).Scan(&exists, &hasChildren)
+			err := tx.QueryRow(ctx, `SELECT TRUE, EXISTS(SELECT 1 FROM categories child WHERE child.parent_id=c.id) FROM categories c WHERE c.id=$1 AND c.is_active=TRUE FOR SHARE`, categoryID).Scan(&exists, &hasChildren)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return Product{}, ErrCategoryNotFound
 			}
@@ -165,6 +169,9 @@ func (r *Repository) Update(ctx context.Context, id string, in UpdateInput) (Pro
 	if err != nil {
 		return Product{}, fmt.Errorf("lock product: %w", err)
 	}
+	if current.Status == "archived" {
+		return Product{}, fmt.Errorf("%w: archived products cannot be edited", ErrConflict)
+	}
 	if in.SKU != nil {
 		current.SKU = *in.SKU
 	}
@@ -201,6 +208,259 @@ func (r *Repository) Update(ctx context.Context, id string, in UpdateInput) (Pro
 	return r.Get(ctx, id)
 }
 
+func ensureProductNotArchived(ctx context.Context, tx pgx.Tx, productID string) error {
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product before catalog mutation: %w", err)
+	}
+	if status == "archived" {
+		return fmt.Errorf("%w: archived products cannot be changed", ErrConflict)
+	}
+	return nil
+}
+
+func (r *Repository) ArchiveProduct(ctx context.Context, productID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin product archive: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product for archive: %w", err)
+	}
+	if status == "archived" {
+		return fmt.Errorf("%w: product is already archived", ErrConflict)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE products SET status='archived' WHERE id=$1`, productID); err != nil {
+		return mapProductDBError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit product archive: %w", mapProductDBError(err))
+	}
+	return nil
+}
+
+func (r *Repository) SetCategories(ctx context.Context, productID string, in SetCategoriesInput) (Product, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Product{}, fmt.Errorf("begin category assignment: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return Product{}, ErrNotFound
+	} else if err != nil {
+		return Product{}, fmt.Errorf("lock product for category assignment: %w", err)
+	}
+	if status == "archived" {
+		return Product{}, fmt.Errorf("%w: archived products cannot be changed", ErrConflict)
+	}
+	if len(in.CategoryIDs) > 0 {
+		if err := locks.LockCategoryTree(ctx, tx); err != nil {
+			return Product{}, err
+		}
+		for _, categoryID := range in.CategoryIDs {
+			var hasChildren bool
+			err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM categories child WHERE child.parent_id=c.id) FROM categories c WHERE c.id=$1 AND c.is_active=TRUE FOR SHARE`, categoryID).Scan(&hasChildren)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Product{}, ErrCategoryNotFound
+			}
+			if err != nil {
+				return Product{}, fmt.Errorf("validate product category: %w", err)
+			}
+			if hasChildren {
+				return Product{}, ErrCategoryNotLeaf
+			}
+		}
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM product_categories WHERE product_id=$1`, productID); err != nil {
+		return Product{}, fmt.Errorf("replace product categories: %w", err)
+	}
+	for _, categoryID := range in.CategoryIDs {
+		primary := in.PrimaryCategoryID != nil && *in.PrimaryCategoryID == categoryID
+		if _, err := tx.Exec(ctx, `INSERT INTO product_categories(product_id,category_id,is_primary) VALUES($1,$2,$3)`, productID, categoryID, primary); err != nil {
+			return Product{}, mapProductDBError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Product{}, fmt.Errorf("commit category assignment: %w", mapProductDBError(err))
+	}
+	return r.Get(ctx, productID)
+}
+
+func (r *Repository) ListImages(ctx context.Context, productID string) ([]ProductImage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check product before listing images: %w", err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := r.pool.Query(ctx, `SELECT id,product_id,image_url,alt_text,sort_order,is_primary,created_at FROM product_images WHERE product_id=$1 ORDER BY is_primary DESC,sort_order,created_at,id`, productID)
+	if err != nil {
+		return nil, fmt.Errorf("list product images: %w", err)
+	}
+	defer rows.Close()
+	items := make([]ProductImage, 0)
+	for rows.Next() {
+		var item ProductImage
+		if err := rows.Scan(&item.ID, &item.ProductID, &item.ImageURL, &item.AltText, &item.SortOrder, &item.IsPrimary, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan product image: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate product images: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) CreateImage(ctx context.Context, productID string, in CreateImageInput) (ProductImage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductImage{}, fmt.Errorf("begin image creation: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return ProductImage{}, ErrNotFound
+	} else if err != nil {
+		return ProductImage{}, fmt.Errorf("lock product for image creation: %w", err)
+	}
+	if status == "archived" {
+		return ProductImage{}, fmt.Errorf("%w: archived products cannot be changed", ErrConflict)
+	}
+	var hasPrimary bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM product_images WHERE product_id=$1 AND is_primary=TRUE)`, productID).Scan(&hasPrimary); err != nil {
+		return ProductImage{}, fmt.Errorf("check primary product image: %w", err)
+	}
+	in.IsPrimary = in.IsPrimary || !hasPrimary
+	if in.IsPrimary {
+		if _, err := tx.Exec(ctx, `UPDATE product_images SET is_primary=FALSE WHERE product_id=$1`, productID); err != nil {
+			return ProductImage{}, fmt.Errorf("clear primary image: %w", err)
+		}
+	}
+	var item ProductImage
+	err = tx.QueryRow(ctx, `INSERT INTO product_images(product_id,image_url,alt_text,sort_order,is_primary) VALUES($1,$2,$3,$4,$5) RETURNING id,product_id,image_url,alt_text,sort_order,is_primary,created_at`, productID, in.ImageURL, cleanText(in.AltText), in.SortOrder, in.IsPrimary).Scan(&item.ID, &item.ProductID, &item.ImageURL, &item.AltText, &item.SortOrder, &item.IsPrimary, &item.CreatedAt)
+	if err != nil {
+		return ProductImage{}, mapProductDBError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ProductImage{}, fmt.Errorf("commit image creation: %w", mapProductDBError(err))
+	}
+	return item, nil
+}
+
+func (r *Repository) UpdateImage(ctx context.Context, productID, imageID string, in UpdateImageInput) (ProductImage, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return ProductImage{}, fmt.Errorf("begin image update: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return ProductImage{}, ErrNotFound
+	} else if err != nil {
+		return ProductImage{}, fmt.Errorf("lock product for image update: %w", err)
+	}
+	if status == "archived" {
+		return ProductImage{}, fmt.Errorf("%w: archived products cannot be changed", ErrConflict)
+	}
+	var item ProductImage
+	err = tx.QueryRow(ctx, `SELECT id,product_id,image_url,alt_text,sort_order,is_primary,created_at FROM product_images WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, imageID).Scan(&item.ID, &item.ProductID, &item.ImageURL, &item.AltText, &item.SortOrder, &item.IsPrimary, &item.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ProductImage{}, ErrImageNotFound
+	}
+	if err != nil {
+		return ProductImage{}, fmt.Errorf("lock product image: %w", err)
+	}
+	wasPrimary := item.IsPrimary
+	if in.ImageURL != nil {
+		item.ImageURL = *in.ImageURL
+	}
+	if in.AltText.Set {
+		item.AltText = in.AltText.Value
+	}
+	if in.SortOrder != nil {
+		item.SortOrder = *in.SortOrder
+	}
+	if in.IsPrimary != nil {
+		item.IsPrimary = *in.IsPrimary
+	}
+	if in.IsPrimary != nil && *in.IsPrimary {
+		if _, err := tx.Exec(ctx, `UPDATE product_images SET is_primary=FALSE WHERE product_id=$1 AND id<>$2`, productID, imageID); err != nil {
+			return ProductImage{}, fmt.Errorf("clear primary image: %w", err)
+		}
+	}
+	err = tx.QueryRow(ctx, `UPDATE product_images SET image_url=$3,alt_text=$4,sort_order=$5,is_primary=$6 WHERE product_id=$1 AND id=$2 RETURNING id,product_id,image_url,alt_text,sort_order,is_primary,created_at`, productID, imageID, item.ImageURL, item.AltText, item.SortOrder, item.IsPrimary).Scan(&item.ID, &item.ProductID, &item.ImageURL, &item.AltText, &item.SortOrder, &item.IsPrimary, &item.CreatedAt)
+	if err != nil {
+		return ProductImage{}, mapProductDBError(err)
+	}
+	if wasPrimary && !item.IsPrimary {
+		if _, err := tx.Exec(ctx, `UPDATE product_images SET is_primary=TRUE WHERE id=(SELECT id FROM product_images WHERE product_id=$1 AND id<>$2 ORDER BY sort_order,created_at,id LIMIT 1)`, productID, imageID); err != nil {
+			return ProductImage{}, fmt.Errorf("promote replacement primary image: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ProductImage{}, fmt.Errorf("commit image update: %w", mapProductDBError(err))
+	}
+	return item, nil
+}
+
+func (r *Repository) DeleteImage(ctx context.Context, productID, imageID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin image deletion: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product for image deletion: %w", err)
+	}
+	if status == "archived" {
+		return fmt.Errorf("%w: archived products cannot be changed", ErrConflict)
+	}
+	res, err := tx.Exec(ctx, `DELETE FROM product_images WHERE product_id=$1 AND id=$2`, productID, imageID)
+	if err != nil {
+		return fmt.Errorf("delete product image: %w", err)
+	}
+	if res.RowsAffected() == 0 {
+		return ErrImageNotFound
+	}
+	var hasPrimary bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM product_images WHERE product_id=$1 AND is_primary=TRUE)`, productID).Scan(&hasPrimary); err != nil {
+		return fmt.Errorf("check remaining primary image: %w", err)
+	}
+	if !hasPrimary {
+		if _, err := tx.Exec(ctx, `UPDATE product_images SET is_primary=TRUE WHERE id=(SELECT id FROM product_images WHERE product_id=$1 ORDER BY sort_order,created_at,id LIMIT 1)`, productID); err != nil {
+			return fmt.Errorf("promote replacement primary image: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit image deletion: %w", mapProductDBError(err))
+	}
+	return nil
+}
+
 func (r *Repository) ListVariants(ctx context.Context, productID string) ([]Variant, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -229,6 +489,9 @@ func (r *Repository) CreateVariant(ctx context.Context, productID string, in Cre
 		return Variant{}, ErrNotFound
 	} else if err != nil {
 		return Variant{}, fmt.Errorf("lock product for variant creation: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return Variant{}, err
 	}
 	var nextNumber int
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(sku_number),0)+1 FROM product_variants WHERE product_id=$1`, productID).Scan(&nextNumber); err != nil {
@@ -270,6 +533,9 @@ func (r *Repository) UpdateVariant(ctx context.Context, productID, variantID str
 		return Variant{}, ErrNotFound
 	} else if err != nil {
 		return Variant{}, fmt.Errorf("lock product before variant update: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return Variant{}, err
 	}
 	var currentSKU string
 	var active bool
@@ -314,6 +580,9 @@ func (r *Repository) ArchiveVariant(ctx context.Context, productID, variantID st
 		return ErrNotFound
 	} else if err != nil {
 		return fmt.Errorf("lock product before variant archive: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return err
 	}
 	var isDefault, isActive bool
 	if err := tx.QueryRow(ctx, `SELECT is_default,is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&isDefault, &isActive); errors.Is(err, pgx.ErrNoRows) {
@@ -631,6 +900,9 @@ func (r *Repository) CreateOption(ctx context.Context, productID string, in Crea
 	} else if err != nil {
 		return ProductOption{}, fmt.Errorf("lock product for option creation: %w", err)
 	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return ProductOption{}, err
+	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO product_options(product_id,name,is_required,sort_order) VALUES($1,$2,$3,$4) RETURNING id`, productID, in.Name, in.IsRequired, in.SortOrder).Scan(&id)
 	if err != nil {
@@ -655,6 +927,9 @@ func (r *Repository) UpdateOption(ctx context.Context, productID, optionID strin
 		return ProductOption{}, ErrNotFound
 	} else if err != nil {
 		return ProductOption{}, fmt.Errorf("lock product for option update: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return ProductOption{}, err
 	}
 	var active bool
 	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
@@ -691,6 +966,9 @@ func (r *Repository) ArchiveOption(ctx context.Context, productID, optionID stri
 		return ErrNotFound
 	} else if err != nil {
 		return fmt.Errorf("lock product for option archive: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return err
 	}
 	var active bool
 	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
@@ -747,6 +1025,9 @@ func (r *Repository) CreateOptionValue(ctx context.Context, productID, optionID 
 	} else if err != nil {
 		return ProductOptionValue{}, fmt.Errorf("lock product for option value creation: %w", err)
 	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return ProductOptionValue{}, err
+	}
 	var active bool
 	if err = tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, optionID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
 		return ProductOptionValue{}, ErrOptionNotFound
@@ -780,6 +1061,9 @@ func (r *Repository) UpdateOptionValue(ctx context.Context, productID, optionID,
 	} else if err != nil {
 		return ProductOptionValue{}, fmt.Errorf("lock product for option value update: %w", err)
 	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return ProductOptionValue{}, err
+	}
 	var active bool
 	if err = tx.QueryRow(ctx, `SELECT po.is_active AND pov.is_active FROM product_options po JOIN product_option_values pov ON pov.option_id=po.id WHERE po.product_id=$1 AND po.id=$2 AND pov.id=$3 FOR UPDATE OF po,pov`, productID, optionID, valueID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
 		return ProductOptionValue{}, ErrOptionValueNotFound
@@ -811,6 +1095,9 @@ func (r *Repository) ArchiveOptionValue(ctx context.Context, productID, optionID
 		return ErrNotFound
 	} else if err != nil {
 		return fmt.Errorf("lock product for option value archive: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return err
 	}
 	var active bool
 	if err = tx.QueryRow(ctx, `SELECT pov.is_active FROM product_options po JOIN product_option_values pov ON pov.option_id=po.id WHERE po.product_id=$1 AND po.id=$2 AND pov.id=$3 FOR UPDATE OF po,pov`, productID, optionID, valueID).Scan(&active); errors.Is(err, pgx.ErrNoRows) {
@@ -937,6 +1224,9 @@ func (r *Repository) SetVariantOption(ctx context.Context, productID, variantID 
 	} else if err != nil {
 		return fmt.Errorf("lock product before assigning variant option: %w", err)
 	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return err
+	}
 	var variantActive bool
 	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&variantActive); errors.Is(err, pgx.ErrNoRows) {
 		return ErrVariantNotFound
@@ -994,6 +1284,9 @@ func (r *Repository) RemoveVariantOption(ctx context.Context, productID, variant
 		return ErrNotFound
 	} else if err != nil {
 		return fmt.Errorf("lock product before removing variant option: %w", err)
+	}
+	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
+		return err
 	}
 	var variantActive bool
 	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&variantActive); errors.Is(err, pgx.ErrNoRows) {

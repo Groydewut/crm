@@ -2,8 +2,14 @@ package http
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"business-management/internal/catalog"
@@ -32,13 +38,29 @@ type productService interface {
 	RemoveVariantOption(context.Context, string, string, string) error
 	CheckPublication(context.Context, string) ([]catalog.PublicationIssue, error)
 	Publish(context.Context, string) (catalog.Product, error)
+	ArchiveProduct(context.Context, string) error
+	SetCategories(context.Context, string, catalog.SetCategoriesInput) (catalog.Product, error)
+	ListImages(context.Context, string) ([]catalog.ProductImage, error)
+	CreateImage(context.Context, string, catalog.CreateImageInput) (catalog.ProductImage, error)
+	UpdateImage(context.Context, string, string, catalog.UpdateImageInput) (catalog.ProductImage, error)
+	DeleteImage(context.Context, string, string) error
 }
 
-func registerProductRoutes(mux *http.ServeMux, service productService) {
+func registerProductRoutes(mux *http.ServeMux, service productService, mediaDirs ...string) {
+	mediaDir := "./uploads"
+	if len(mediaDirs) > 0 && strings.TrimSpace(mediaDirs[0]) != "" {
+		mediaDir = mediaDirs[0]
+	}
 	mux.HandleFunc("GET /api/v1/products", func(w http.ResponseWriter, r *http.Request) { listProducts(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products", func(w http.ResponseWriter, r *http.Request) { createProduct(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}", func(w http.ResponseWriter, r *http.Request) { getProduct(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}", func(w http.ResponseWriter, r *http.Request) { updateProduct(w, r, service) })
+	mux.HandleFunc("DELETE /api/v1/products/{id}", func(w http.ResponseWriter, r *http.Request) { archiveProduct(w, r, service) })
+	mux.HandleFunc("PUT /api/v1/products/{id}/categories", func(w http.ResponseWriter, r *http.Request) { setProductCategories(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/images", func(w http.ResponseWriter, r *http.Request) { listProductImages(w, r, service) })
+	mux.HandleFunc("POST /api/v1/products/{id}/images", func(w http.ResponseWriter, r *http.Request) { createProductImage(w, r, service, mediaDir) })
+	mux.HandleFunc("PATCH /api/v1/products/{id}/images/{imageId}", func(w http.ResponseWriter, r *http.Request) { updateProductImage(w, r, service, mediaDir) })
+	mux.HandleFunc("DELETE /api/v1/products/{id}/images/{imageId}", func(w http.ResponseWriter, r *http.Request) { deleteProductImage(w, r, service, mediaDir) })
 	mux.HandleFunc("GET /api/v1/products/{id}/publication-check", func(w http.ResponseWriter, r *http.Request) { checkProductPublication(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products/{id}/publish", func(w http.ResponseWriter, r *http.Request) { publishProduct(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { listProductVariants(w, r, service) })
@@ -121,6 +143,198 @@ func updateProduct(w http.ResponseWriter, r *http.Request, s productService) {
 	writeJSON(w, http.StatusOK, map[string]any{"data": item})
 }
 
+func archiveProduct(w http.ResponseWriter, r *http.Request, s productService) {
+	if err := s.ArchiveProduct(r.Context(), r.PathValue("id")); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+func setProductCategories(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.SetCategoriesInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.SetCategories(r.Context(), r.PathValue("id"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item.Categories})
+}
+func listProductImages(w http.ResponseWriter, r *http.Request, s productService) {
+	items, err := s.ListImages(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+
+const maxProductImageSize = 10 << 20
+
+func createProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		uploadProductImage(w, r, s, mediaDir)
+		return
+	}
+	var input catalog.CreateImageInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.CreateImage(r.Context(), r.PathValue("id"), input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+
+func uploadProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxProductImageSize+(1<<20))
+	if err := r.ParseMultipartForm(maxProductImageSize); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_multipart", "invalid multipart form or request too large", requestIDFromContext(r.Context()))
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "missing_file", "multipart field 'file' is required", requestIDFromContext(r.Context()))
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxProductImageSize+1))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_file", "could not read image", requestIDFromContext(r.Context()))
+		return
+	}
+	if len(data) == 0 || len(data) > maxProductImageSize {
+		writeError(w, http.StatusBadRequest, "invalid_file", "image must be between 1 byte and 10 MiB", requestIDFromContext(r.Context()))
+		return
+	}
+	contentType := http.DetectContentType(data[:min(len(data), 512)])
+	extensions := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+	ext, ok := extensions[contentType]
+	if !ok {
+		writeError(w, http.StatusBadRequest, "unsupported_image_type", "only JPEG, PNG and WebP images are supported", requestIDFromContext(r.Context()))
+		return
+	}
+	var randomID [16]byte
+	if _, err := rand.Read(randomID[:]); err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not create image identifier", requestIDFromContext(r.Context()))
+		return
+	}
+	filename := hex.EncodeToString(randomID[:]) + ext
+	productDir := filepath.Join(mediaDir, "products")
+	if err := os.MkdirAll(productDir, 0750); err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not prepare image storage", requestIDFromContext(r.Context()))
+		return
+	}
+	path := filepath.Join(productDir, filename)
+	if err := os.WriteFile(path, data, 0640); err != nil {
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not store image", requestIDFromContext(r.Context()))
+		return
+	}
+	sortOrder := 0
+	if raw := r.FormValue("sort_order"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			_ = os.Remove(path)
+			writeError(w, http.StatusBadRequest, "validation_error", "sort_order must be a non-negative integer", requestIDFromContext(r.Context()))
+			return
+		}
+		sortOrder = parsed
+	}
+	isPrimary := false
+	if raw := r.FormValue("is_primary"); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			_ = os.Remove(path)
+			writeError(w, http.StatusBadRequest, "validation_error", "is_primary must be true or false", requestIDFromContext(r.Context()))
+			return
+		}
+		isPrimary = parsed
+	}
+	var altText *string
+	if raw := strings.TrimSpace(r.FormValue("alt_text")); raw != "" {
+		altText = &raw
+	}
+	input := catalog.CreateImageInput{ImageURL: "/media/products/" + filename, AltText: altText, SortOrder: sortOrder, IsPrimary: isPrimary}
+	item, err := s.CreateImage(r.Context(), r.PathValue("id"), input)
+	if err != nil {
+		_ = os.Remove(path)
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+
+func updateProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
+	productID, imageID := r.PathValue("id"), r.PathValue("imageId")
+	before, err := s.ListImages(r.Context(), productID)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	var input catalog.UpdateImageInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	item, err := s.UpdateImage(r.Context(), productID, imageID, input)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	for _, old := range before {
+		if old.ID == imageID && old.ImageURL != item.ImageURL {
+			removeLocalProductImage(mediaDir, old.ImageURL)
+			break
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+
+func deleteProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
+	productID, imageID := r.PathValue("id"), r.PathValue("imageId")
+	images, err := s.ListImages(r.Context(), productID)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	var imageURL string
+	for _, item := range images {
+		if item.ID == imageID {
+			imageURL = item.ImageURL
+			break
+		}
+	}
+	if err := s.DeleteImage(r.Context(), productID, imageID); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	if imageURL != "" {
+		removeLocalProductImage(mediaDir, imageURL)
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func removeLocalProductImage(mediaDir, imageURL string) {
+	const prefix = "/media/products/"
+	if !strings.HasPrefix(imageURL, prefix) {
+		return
+	}
+	name := strings.TrimPrefix(imageURL, prefix)
+	if name == "" || filepath.Base(name) != name {
+		return
+	}
+	_ = os.Remove(filepath.Join(mediaDir, "products", name))
+}
+
 func checkProductPublication(w http.ResponseWriter, r *http.Request, s productService) {
 	issues, err := s.CheckPublication(r.Context(), r.PathValue("id"))
 	if err != nil {
@@ -195,7 +409,7 @@ func writeProductError(w http.ResponseWriter, err error, r *http.Request) {
 		return
 	}
 	switch {
-	case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrVariantNotFound), errors.Is(err, catalog.ErrCategoryNotFound), errors.Is(err, catalog.ErrOptionNotFound), errors.Is(err, catalog.ErrOptionValueNotFound):
+	case errors.Is(err, catalog.ErrNotFound), errors.Is(err, catalog.ErrVariantNotFound), errors.Is(err, catalog.ErrCategoryNotFound), errors.Is(err, catalog.ErrOptionNotFound), errors.Is(err, catalog.ErrOptionValueNotFound), errors.Is(err, catalog.ErrImageNotFound):
 		writeError(w, http.StatusNotFound, "not_found", err.Error(), requestIDFromContext(r.Context()))
 	case errors.Is(err, catalog.ErrInvalid):
 		writeError(w, http.StatusBadRequest, "validation_error", err.Error(), requestIDFromContext(r.Context()))

@@ -20,7 +20,12 @@ func NewHandler(cfg config.Config, logger *slog.Logger, pool *pgxpool.Pool) stdh
 	registerCategoryRoutes(mux, categorySvc)
 	productRepo := catalog.NewRepository(pool)
 	productSvc := catalog.NewService(productRepo)
-	registerProductRoutes(mux, productSvc)
+	mediaDir := cfg.MediaDir
+	if mediaDir == "" {
+		mediaDir = "./uploads"
+	}
+	registerProductRoutes(mux, productSvc, mediaDir)
+	mux.Handle("GET /media/", stdhttp.StripPrefix("/media/", stdhttp.FileServer(stdhttp.Dir(mediaDir))))
 
 	var handler stdhttp.Handler = mux
 	handler = securityHeaders(handler)

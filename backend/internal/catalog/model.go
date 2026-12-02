@@ -16,6 +16,7 @@ var (
 	ErrOptionNotFound      = errors.New("product option not found")
 	ErrOptionValueNotFound = errors.New("product option value not found")
 	ErrPublicationBlocked  = errors.New("product publication is blocked")
+	ErrImageNotFound       = errors.New("product image not found")
 )
 
 type Product struct {
@@ -30,7 +31,37 @@ type Product struct {
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
 	Categories  []ProductCategory `json:"categories,omitempty"`
+	Images      []ProductImage    `json:"images,omitempty"`
 	Variants    []Variant         `json:"variants,omitempty"`
+}
+
+type ProductImage struct {
+	ID        string    `json:"id"`
+	ProductID string    `json:"product_id"`
+	ImageURL  string    `json:"image_url"`
+	AltText   *string   `json:"alt_text"`
+	SortOrder int       `json:"sort_order"`
+	IsPrimary bool      `json:"is_primary"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+type CreateImageInput struct {
+	ImageURL  string  `json:"image_url"`
+	AltText   *string `json:"alt_text"`
+	SortOrder int     `json:"sort_order"`
+	IsPrimary bool    `json:"is_primary"`
+}
+
+type UpdateImageInput struct {
+	ImageURL  *string        `json:"image_url"`
+	AltText   NullableString `json:"alt_text"`
+	SortOrder *int           `json:"sort_order"`
+	IsPrimary *bool          `json:"is_primary"`
+}
+
+type SetCategoriesInput struct {
+	CategoryIDs       []string `json:"category_ids"`
+	PrimaryCategoryID *string  `json:"primary_category_id"`
 }
 
 type ProductCategory struct {

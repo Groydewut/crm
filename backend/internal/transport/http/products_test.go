@@ -1,10 +1,14 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -20,6 +24,7 @@ type fakeProductService struct {
 	publicationIssues []catalog.PublicationIssue
 	published         bool
 	publishErr        error
+	createdImage      catalog.CreateImageInput
 }
 
 func (f *fakeProductService) List(_ context.Context, filter catalog.ListFilter) (catalog.ListResult, error) {
@@ -95,6 +100,21 @@ func (f *fakeProductService) Publish(_ context.Context, id string) (catalog.Prod
 	f.published = true
 	return catalog.Product{ID: id, Status: "published"}, nil
 }
+func (f *fakeProductService) ArchiveProduct(context.Context, string) error { return nil }
+func (f *fakeProductService) SetCategories(_ context.Context, id string, in catalog.SetCategoriesInput) (catalog.Product, error) {
+	return catalog.Product{ID: id}, nil
+}
+func (f *fakeProductService) ListImages(context.Context, string) ([]catalog.ProductImage, error) {
+	return []catalog.ProductImage{}, nil
+}
+func (f *fakeProductService) CreateImage(_ context.Context, id string, in catalog.CreateImageInput) (catalog.ProductImage, error) {
+	f.createdImage = in
+	return catalog.ProductImage{ProductID: id, ImageURL: in.ImageURL}, nil
+}
+func (f *fakeProductService) UpdateImage(_ context.Context, id, imageID string, in catalog.UpdateImageInput) (catalog.ProductImage, error) {
+	return catalog.ProductImage{ProductID: id, ID: imageID}, nil
+}
+func (f *fakeProductService) DeleteImage(context.Context, string, string) error { return nil }
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
 	mux := http.NewServeMux()
@@ -228,5 +248,67 @@ func TestPublicationBlockedErrorMatchesSentinel(t *testing.T) {
 	err := &catalog.PublicationBlockedError{}
 	if !errors.Is(err, catalog.ErrPublicationBlocked) {
 		t.Fatal("PublicationBlockedError must match ErrPublicationBlocked")
+	}
+}
+
+func TestCreateProductImageReturnsCreated(t *testing.T) {
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{})
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/images", strings.NewReader(`{"image_url":"https://cdn.example.com/item.jpg","is_primary":true}`))
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
+	}
+}
+func TestArchiveProductReturnsNoContent(t *testing.T) {
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{})
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000", nil)
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusNoContent {
+		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestUploadProductImageStoresImageFile(t *testing.T) {
+	mediaDir := t.TempDir()
+	service := &fakeProductService{}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service, mediaDir)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "picture.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = part.Write([]byte("\x89PNG\r\n\x1a\nimage-data")); err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.WriteField("alt_text", "Test image")
+	_ = writer.WriteField("is_primary", "true")
+	if err = writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/images", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.HasPrefix(service.createdImage.ImageURL, "/media/products/") {
+		t.Fatalf("unexpected image URL: %q", service.createdImage.ImageURL)
+	}
+	matches, err := filepath.Glob(filepath.Join(mediaDir, "products", "*.png"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("stored image count=%d, want 1", len(matches))
+	}
+	if _, err := os.Stat(matches[0]); err != nil {
+		t.Fatalf("stored file is missing: %v", err)
 	}
 }

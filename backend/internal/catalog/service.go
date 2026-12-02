@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math/big"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -13,6 +14,7 @@ import (
 var catalogUUIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 var pricePattern = regexp.MustCompile(`^[0-9]{1,10}(\.[0-9]{1,2})?$`)
 var adjustmentPattern = regexp.MustCompile(`^-?[0-9]{1,10}(\.[0-9]{1,2})?$`)
+var localImageURLPattern = regexp.MustCompile(`^/media/products/[a-f0-9]{32}\.(jpg|png|webp)$`)
 
 type Store interface {
 	List(context.Context, ListFilter) ([]Product, int64, error)
@@ -37,6 +39,12 @@ type Store interface {
 	RemoveVariantOption(context.Context, string, string, string) error
 	CheckPublication(context.Context, string) ([]PublicationIssue, error)
 	Publish(context.Context, string) (Product, error)
+	ArchiveProduct(context.Context, string) error
+	SetCategories(context.Context, string, SetCategoriesInput) (Product, error)
+	ListImages(context.Context, string) ([]ProductImage, error)
+	CreateImage(context.Context, string, CreateImageInput) (ProductImage, error)
+	UpdateImage(context.Context, string, string, UpdateImageInput) (ProductImage, error)
+	DeleteImage(context.Context, string, string) error
 }
 
 type Service struct{ store Store }
@@ -55,6 +63,111 @@ func (s *Service) Publish(ctx context.Context, productID string) (Product, error
 		return Product{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
 	}
 	return s.store.Publish(ctx, productID)
+}
+
+func (s *Service) ArchiveProduct(ctx context.Context, productID string) error {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.ArchiveProduct(ctx, productID)
+}
+
+func (s *Service) SetCategories(ctx context.Context, productID string, in SetCategoriesInput) (Product, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return Product{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	seen := make(map[string]struct{}, len(in.CategoryIDs))
+	for _, id := range in.CategoryIDs {
+		if !catalogUUIDPattern.MatchString(id) {
+			return Product{}, fmt.Errorf("%w: category_ids must contain UUIDs", ErrInvalid)
+		}
+		if _, ok := seen[id]; ok {
+			return Product{}, fmt.Errorf("%w: duplicate category_id", ErrInvalid)
+		}
+		seen[id] = struct{}{}
+	}
+	if len(in.CategoryIDs) == 0 {
+		if in.PrimaryCategoryID != nil {
+			return Product{}, fmt.Errorf("%w: primary category requires at least one category", ErrInvalid)
+		}
+	} else {
+		if in.PrimaryCategoryID == nil || !catalogUUIDPattern.MatchString(*in.PrimaryCategoryID) {
+			return Product{}, fmt.Errorf("%w: primary_category_id is required and must be a UUID", ErrInvalid)
+		}
+		if _, ok := seen[*in.PrimaryCategoryID]; !ok {
+			return Product{}, fmt.Errorf("%w: primary_category_id must be included in category_ids", ErrInvalid)
+		}
+	}
+	return s.store.SetCategories(ctx, productID, in)
+}
+
+func (s *Service) ListImages(ctx context.Context, productID string) ([]ProductImage, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return nil, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.ListImages(ctx, productID)
+}
+
+func (s *Service) CreateImage(ctx context.Context, productID string, in CreateImageInput) (ProductImage, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return ProductImage{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	if err := validateImageInput(in.ImageURL, in.AltText, in.SortOrder); err != nil {
+		return ProductImage{}, err
+	}
+	in.ImageURL = strings.TrimSpace(in.ImageURL)
+	return s.store.CreateImage(ctx, productID, in)
+}
+
+func (s *Service) UpdateImage(ctx context.Context, productID, imageID string, in UpdateImageInput) (ProductImage, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(imageID) {
+		return ProductImage{}, fmt.Errorf("%w: product and image ids must be UUIDs", ErrInvalid)
+	}
+	if in.ImageURL != nil {
+		v := strings.TrimSpace(*in.ImageURL)
+		if err := validateImageInput(v, nil, 0); err != nil {
+			return ProductImage{}, err
+		}
+		in.ImageURL = &v
+	}
+	if in.AltText.Set && in.AltText.Value != nil {
+		v := strings.TrimSpace(*in.AltText.Value)
+		if utf8.RuneCountInString(v) > 250 {
+			return ProductImage{}, fmt.Errorf("%w: alt_text is too long", ErrInvalid)
+		}
+		in.AltText.Value = &v
+	}
+	if in.SortOrder != nil && *in.SortOrder < 0 {
+		return ProductImage{}, fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	if in.ImageURL == nil && !in.AltText.Set && in.SortOrder == nil && in.IsPrimary == nil {
+		return ProductImage{}, fmt.Errorf("%w: at least one field must be provided", ErrInvalid)
+	}
+	return s.store.UpdateImage(ctx, productID, imageID, in)
+}
+
+func (s *Service) DeleteImage(ctx context.Context, productID, imageID string) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(imageID) {
+		return fmt.Errorf("%w: product and image ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.DeleteImage(ctx, productID, imageID)
+}
+
+func validateImageInput(imageURL string, altText *string, sortOrder int) error {
+	imageURL = strings.TrimSpace(imageURL)
+	if !localImageURLPattern.MatchString(imageURL) {
+		parsed, err := url.ParseRequestURI(imageURL)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			return fmt.Errorf("%w: image_url must be an absolute http/https URL or a managed local image path", ErrInvalid)
+		}
+	}
+	if altText != nil && utf8.RuneCountInString(strings.TrimSpace(*altText)) > 250 {
+		return fmt.Errorf("%w: alt_text is too long", ErrInvalid)
+	}
+	if sortOrder < 0 {
+		return fmt.Errorf("%w: sort_order cannot be negative", ErrInvalid)
+	}
+	return nil
 }
 
 func (s *Service) List(ctx context.Context, f ListFilter) (ListResult, error) {

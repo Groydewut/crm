@@ -83,6 +83,20 @@ func (m *memoryStore) Publish(_ context.Context, id string) (Product, error) {
 	m.published = Product{ID: id, Status: "published"}
 	return m.published, nil
 }
+func (m *memoryStore) ArchiveProduct(context.Context, string) error { return nil }
+func (m *memoryStore) SetCategories(_ context.Context, id string, in SetCategoriesInput) (Product, error) {
+	return Product{ID: id}, nil
+}
+func (m *memoryStore) ListImages(context.Context, string) ([]ProductImage, error) {
+	return []ProductImage{}, nil
+}
+func (m *memoryStore) CreateImage(_ context.Context, productID string, in CreateImageInput) (ProductImage, error) {
+	return ProductImage{ProductID: productID, ImageURL: in.ImageURL}, nil
+}
+func (m *memoryStore) UpdateImage(_ context.Context, productID, imageID string, in UpdateImageInput) (ProductImage, error) {
+	return ProductImage{ProductID: productID, ID: imageID}, nil
+}
+func (m *memoryStore) DeleteImage(context.Context, string, string) error { return nil }
 
 func TestCreateNormalizesAndPassesValidInput(t *testing.T) {
 	store := &memoryStore{}
@@ -275,3 +289,42 @@ func TestPublishPassesValidProductIDToStore(t *testing.T) {
 		t.Fatalf("unexpected product: %+v", product)
 	}
 }
+
+func TestCreateImageRequiresAbsoluteHTTPURL(t *testing.T) {
+	store := &memoryStore{}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	for _, value := range []string{"/image.jpg", "file:///tmp/image.jpg", "javascript:alert(1)"} {
+		if _, err := NewService(store).CreateImage(context.Background(), id, CreateImageInput{ImageURL: value}); !errors.Is(err, ErrInvalid) {
+			t.Errorf("URL %q: error=%v, want ErrInvalid", value, err)
+		}
+	}
+}
+func TestCreateImageAcceptsManagedLocalPath(t *testing.T) {
+	store := &memoryStore{}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	_, err := NewService(store).CreateImage(context.Background(), id, CreateImageInput{ImageURL: "/media/products/0123456789abcdef0123456789abcdef.jpg"})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+func TestCreateImageAcceptsHTTPSURL(t *testing.T) {
+	store := &memoryStore{}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	got, err := NewService(store).CreateImage(context.Background(), id, CreateImageInput{ImageURL: " https://cdn.example.com/product.jpg ", AltText: ptrString(" Product ")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ImageURL != "https://cdn.example.com/product.jpg" {
+		t.Fatalf("image URL not normalized: %q", got.ImageURL)
+	}
+}
+func TestSetCategoriesRequiresPrimaryCategory(t *testing.T) {
+	store := &memoryStore{}
+	id := "123e4567-e89b-12d3-a456-426614174000"
+	cat := "123e4567-e89b-12d3-a456-426614174001"
+	_, err := NewService(store).SetCategories(context.Background(), id, SetCategoriesInput{CategoryIDs: []string{cat}})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}
+func ptrString(v string) *string { return &v }

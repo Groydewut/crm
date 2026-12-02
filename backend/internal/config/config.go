@@ -14,6 +14,7 @@ import (
 type Config struct {
 	AppEnv              string
 	HTTPAddr            string
+	MediaDir            string
 	ReadHeaderTimeout   time.Duration
 	ReadTimeout         time.Duration
 	WriteTimeout        time.Duration
@@ -31,6 +32,7 @@ func Load() (Config, error) {
 	cfg := Config{
 		AppEnv:             getString("APP_ENV", "development"),
 		HTTPAddr:           getString("HTTP_ADDR", ":8080"),
+		MediaDir:           getString("MEDIA_DIR", "./uploads"),
 		DatabaseURL:        strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		CORSAllowedOrigins: getCSV("CORS_ALLOWED_ORIGINS"),
 	}

@@ -16,6 +16,8 @@ import (
 
 type Repository struct{ pool *pgxpool.Pool }
 
+var _ Store = (*Repository)(nil)
+
 func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: pool} }
 
 const productColumns = `p.id, s.sku, p.name, p.slug, p.description, p.product_type, p.status, p.base_price::text, p.created_at, p.updated_at`
@@ -134,7 +136,7 @@ func (r *Repository) Create(ctx context.Context, in CreateInput) (Product, error
 		return Product{}, mapProductDBError(err)
 	}
 	var variantID string
-	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,is_default,is_active) VALUES($1,1,$2,TRUE,TRUE) RETURNING id`, p.ID, p.Name).Scan(&variantID); err != nil {
+	if err := tx.QueryRow(ctx, `INSERT INTO product_variants(product_id,sku_number,name_override,is_default,is_active) VALUES($1,1,NULL,TRUE,TRUE) RETURNING id`, p.ID).Scan(&variantID); err != nil {
 		return Product{}, mapProductDBError(err)
 	}
 	if _, err := tx.Exec(ctx, `INSERT INTO catalog_skus(sku,variant_id) VALUES($1,$2)`, in.SKU+"-V01", variantID); err != nil {
@@ -493,6 +495,13 @@ func (r *Repository) CreateVariant(ctx context.Context, productID string, in Cre
 	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
 		return Variant{}, err
 	}
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1`, productID).Scan(&status); err != nil {
+		return Variant{}, fmt.Errorf("read product status before variant creation: %w", err)
+	}
+	if status == "published" {
+		return Variant{}, fmt.Errorf("%w: unpublish the product before adding variants", ErrConflict)
+	}
 	var nextNumber int
 	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(sku_number),0)+1 FROM product_variants WHERE product_id=$1`, productID).Scan(&nextNumber); err != nil {
 		return Variant{}, fmt.Errorf("get next variant SKU number: %w", err)
@@ -658,6 +667,35 @@ func (r *Repository) Publish(ctx context.Context, productID string) (Product, er
 	return r.Get(ctx, productID)
 }
 
+// Unpublish moves a published product back to draft before structural edits.
+func (r *Repository) Unpublish(ctx context.Context, productID string) (Product, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Product{}, fmt.Errorf("begin product unpublication: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	var status string
+	if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&status); errors.Is(err, pgx.ErrNoRows) {
+		return Product{}, ErrNotFound
+	} else if err != nil {
+		return Product{}, fmt.Errorf("lock product for unpublication: %w", err)
+	}
+	if status == "archived" {
+		return Product{}, fmt.Errorf("%w: archived products cannot be unpublished", ErrConflict)
+	}
+	if status == "published" {
+		if _, err := tx.Exec(ctx, `UPDATE products SET status='draft' WHERE id=$1`, productID); err != nil {
+			return Product{}, mapProductDBError(err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Product{}, fmt.Errorf("commit product unpublication: %w", mapProductDBError(err))
+	}
+	return r.Get(ctx, productID)
+}
+
 type publicationQueryer interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
@@ -793,6 +831,39 @@ func (r *Repository) getVariants(ctx context.Context, q interface {
 	return items, nil
 }
 
+func (r *Repository) ListHistory(ctx context.Context, productID string, limit int) ([]ProductHistoryEntry, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM products WHERE id=$1)`, productID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check product before listing history: %w", err)
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := r.pool.Query(ctx, `SELECT id,product_id,event_type,entity_type,entity_id,old_data,new_data,created_at
+		FROM product_history WHERE product_id=$1 ORDER BY created_at DESC,id DESC LIMIT $2`, productID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list product history: %w", err)
+	}
+	defer rows.Close()
+	items := make([]ProductHistoryEntry, 0)
+	for rows.Next() {
+		var item ProductHistoryEntry
+		var oldData, newData []byte
+		if err := rows.Scan(&item.ID, &item.ProductID, &item.EventType, &item.EntityType, &item.EntityID, &oldData, &newData, &item.CreatedAt); err != nil {
+			return nil, fmt.Errorf("scan product history: %w", err)
+		}
+		item.OldData = oldData
+		item.NewData = newData
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate product history: %w", err)
+	}
+	return items, nil
+}
+
 func scanProduct(row pgx.Row) (Product, error) {
 	var p Product
 	err := row.Scan(&p.ID, &p.SKU, &p.Name, &p.Slug, &p.Description, &p.ProductType, &p.Status, &p.BasePrice, &p.CreatedAt, &p.UpdatedAt)
@@ -902,6 +973,15 @@ func (r *Repository) CreateOption(ctx context.Context, productID string, in Crea
 	}
 	if err := ensureProductNotArchived(ctx, tx, productID); err != nil {
 		return ProductOption{}, err
+	}
+	if in.IsRequired {
+		var status string
+		if err := tx.QueryRow(ctx, `SELECT status FROM products WHERE id=$1`, productID).Scan(&status); err != nil {
+			return ProductOption{}, fmt.Errorf("read product status before required option creation: %w", err)
+		}
+		if status == "published" {
+			return ProductOption{}, fmt.Errorf("%w: unpublish the product before adding a required characteristic", ErrConflict)
+		}
 	}
 	var id string
 	err = tx.QueryRow(ctx, `INSERT INTO product_options(product_id,name,is_required,sort_order) VALUES($1,$2,$3,$4) RETURNING id`, productID, in.Name, in.IsRequired, in.SortOrder).Scan(&id)

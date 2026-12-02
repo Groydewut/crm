@@ -7,6 +7,8 @@ import (
 	"testing"
 )
 
+var _ Store = (*memoryStore)(nil)
+
 type memoryStore struct {
 	created           CreateInput
 	updated           UpdateInput
@@ -82,6 +84,12 @@ func (m *memoryStore) CheckPublication(context.Context, string) ([]PublicationIs
 func (m *memoryStore) Publish(_ context.Context, id string) (Product, error) {
 	m.published = Product{ID: id, Status: "published"}
 	return m.published, nil
+}
+func (m *memoryStore) Unpublish(_ context.Context, id string) (Product, error) {
+	return Product{ID: id, Status: "draft"}, nil
+}
+func (m *memoryStore) ListHistory(context.Context, string, int) ([]ProductHistoryEntry, error) {
+	return []ProductHistoryEntry{}, nil
 }
 func (m *memoryStore) ArchiveProduct(context.Context, string) error { return nil }
 func (m *memoryStore) SetCategories(_ context.Context, id string, in SetCategoriesInput) (Product, error) {
@@ -328,3 +336,11 @@ func TestSetCategoriesRequiresPrimaryCategory(t *testing.T) {
 	}
 }
 func ptrString(v string) *string { return &v }
+
+func TestListHistoryRejectsInvalidLimit(t *testing.T) {
+	store := &memoryStore{}
+	_, err := NewService(store).ListHistory(context.Background(), "123e4567-e89b-12d3-a456-426614174000", 201)
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
+	}
+}

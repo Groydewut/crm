@@ -39,6 +39,8 @@ type Store interface {
 	RemoveVariantOption(context.Context, string, string, string) error
 	CheckPublication(context.Context, string) ([]PublicationIssue, error)
 	Publish(context.Context, string) (Product, error)
+	Unpublish(context.Context, string) (Product, error)
+	ListHistory(context.Context, string, int) ([]ProductHistoryEntry, error)
 	ArchiveProduct(context.Context, string) error
 	SetCategories(context.Context, string, SetCategoriesInput) (Product, error)
 	ListImages(context.Context, string) ([]ProductImage, error)
@@ -63,6 +65,23 @@ func (s *Service) Publish(ctx context.Context, productID string) (Product, error
 		return Product{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
 	}
 	return s.store.Publish(ctx, productID)
+}
+
+func (s *Service) Unpublish(ctx context.Context, productID string) (Product, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return Product{}, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	return s.store.Unpublish(ctx, productID)
+}
+
+func (s *Service) ListHistory(ctx context.Context, productID string, limit int) ([]ProductHistoryEntry, error) {
+	if !catalogUUIDPattern.MatchString(productID) {
+		return nil, fmt.Errorf("%w: product id must be a UUID", ErrInvalid)
+	}
+	if limit < 1 || limit > 200 {
+		return nil, fmt.Errorf("%w: history limit must be between 1 and 200", ErrInvalid)
+	}
+	return s.store.ListHistory(ctx, productID, limit)
 }
 
 func (s *Service) ArchiveProduct(ctx context.Context, productID string) error {

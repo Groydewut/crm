@@ -1,10 +1,15 @@
 package http
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"os"
@@ -38,6 +43,8 @@ type productService interface {
 	RemoveVariantOption(context.Context, string, string, string) error
 	CheckPublication(context.Context, string) ([]catalog.PublicationIssue, error)
 	Publish(context.Context, string) (catalog.Product, error)
+	Unpublish(context.Context, string) (catalog.Product, error)
+	ListHistory(context.Context, string, int) ([]catalog.ProductHistoryEntry, error)
 	ArchiveProduct(context.Context, string) error
 	SetCategories(context.Context, string, catalog.SetCategoriesInput) (catalog.Product, error)
 	ListImages(context.Context, string) ([]catalog.ProductImage, error)
@@ -63,6 +70,8 @@ func registerProductRoutes(mux *http.ServeMux, service productService, mediaDirs
 	mux.HandleFunc("DELETE /api/v1/products/{id}/images/{imageId}", func(w http.ResponseWriter, r *http.Request) { deleteProductImage(w, r, service, mediaDir) })
 	mux.HandleFunc("GET /api/v1/products/{id}/publication-check", func(w http.ResponseWriter, r *http.Request) { checkProductPublication(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products/{id}/publish", func(w http.ResponseWriter, r *http.Request) { publishProduct(w, r, service) })
+	mux.HandleFunc("POST /api/v1/products/{id}/unpublish", func(w http.ResponseWriter, r *http.Request) { unpublishProduct(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/history", func(w http.ResponseWriter, r *http.Request) { listProductHistory(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { listProductVariants(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { createProductVariant(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { updateProductVariant(w, r, service) })
@@ -172,7 +181,11 @@ func listProductImages(w http.ResponseWriter, r *http.Request, s productService)
 	writeJSON(w, http.StatusOK, map[string]any{"data": items})
 }
 
-const maxProductImageSize = 10 << 20
+const (
+	maxProductImageSize      = 10 << 20
+	maxProductImageDimension = 12000
+	maxProductImagePixels    = 40_000_000
+)
 
 func createProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
@@ -190,6 +203,81 @@ func createProductImage(w http.ResponseWriter, r *http.Request, s productService
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"data": item})
+}
+
+func validProductImageDimensions(width, height int) bool {
+	return width > 0 && height > 0 && width <= maxProductImageDimension && height <= maxProductImageDimension && uint64(width)*uint64(height) <= maxProductImagePixels
+}
+
+func validateUploadedImage(data []byte) (string, error) {
+	if len(data) < 12 {
+		return "", errors.New("file is not a valid JPEG, PNG or WebP image")
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		if uint64(binary.LittleEndian.Uint32(data[4:8]))+8 != uint64(len(data)) {
+			return "", errors.New("WebP file has an invalid RIFF length")
+		}
+		foundImageBitstream := false
+		offset := 12
+		for offset+8 <= len(data) {
+			chunkType := string(data[offset : offset+4])
+			chunkSize := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+			chunkStart := offset + 8
+			chunkEnd := chunkStart + chunkSize
+			if chunkEnd > len(data) {
+				return "", errors.New("WebP file contains a truncated chunk")
+			}
+			chunk := data[chunkStart:chunkEnd]
+			switch chunkType {
+			case "VP8 ":
+				if len(chunk) < 10 || !bytes.Equal(chunk[3:6], []byte{0x9d, 0x01, 0x2a}) {
+					return "", errors.New("WebP lossy frame header is invalid")
+				}
+				width := binary.LittleEndian.Uint16(chunk[6:8]) & 0x3fff
+				height := binary.LittleEndian.Uint16(chunk[8:10]) & 0x3fff
+				if !validProductImageDimensions(int(width), int(height)) {
+					return "", errors.New("WebP image dimensions exceed the allowed limits")
+				}
+				foundImageBitstream = true
+			case "VP8L":
+				if len(chunk) < 5 || chunk[0] != 0x2f {
+					return "", errors.New("WebP lossless frame header is invalid")
+				}
+				width := 1 + (uint16(chunk[2]&0x3f) << 8) + uint16(chunk[1])
+				height := 1 + (uint16(chunk[4]&0x0f) << 10) + (uint16(chunk[3]) << 2) + (uint16(chunk[2]&0xc0) >> 6)
+				if !validProductImageDimensions(int(width), int(height)) {
+					return "", errors.New("WebP image dimensions exceed the allowed limits")
+				}
+				foundImageBitstream = true
+			}
+			offset = chunkEnd + (chunkSize % 2)
+		}
+		if offset != len(data) {
+			return "", errors.New("WebP file ends with an incomplete chunk header")
+		}
+		if !foundImageBitstream {
+			return "", errors.New("WebP file does not contain a valid VP8 or VP8L image frame")
+		}
+		return ".webp", nil
+	}
+	config, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil {
+		return "", errors.New("file is not a decodable JPEG or PNG image")
+	}
+	if !validProductImageDimensions(config.Width, config.Height) {
+		return "", errors.New("image dimensions exceed the allowed limits")
+	}
+	if _, _, err := image.Decode(bytes.NewReader(data)); err != nil {
+		return "", errors.New("image data is corrupted or incomplete")
+	}
+	switch format {
+	case "jpeg":
+		return ".jpg", nil
+	case "png":
+		return ".png", nil
+	default:
+		return "", errors.New("only JPEG, PNG and WebP images are supported")
+	}
 }
 
 func uploadProductImage(w http.ResponseWriter, r *http.Request, s productService, mediaDir string) {
@@ -216,11 +304,9 @@ func uploadProductImage(w http.ResponseWriter, r *http.Request, s productService
 		writeError(w, http.StatusBadRequest, "invalid_file", "image must be between 1 byte and 10 MiB", requestIDFromContext(r.Context()))
 		return
 	}
-	contentType := http.DetectContentType(data[:min(len(data), 512)])
-	extensions := map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
-	ext, ok := extensions[contentType]
-	if !ok {
-		writeError(w, http.StatusBadRequest, "unsupported_image_type", "only JPEG, PNG and WebP images are supported", requestIDFromContext(r.Context()))
+	ext, validationErr := validateUploadedImage(data)
+	if validationErr != nil {
+		writeError(w, http.StatusBadRequest, "invalid_image", validationErr.Error(), requestIDFromContext(r.Context()))
 		return
 	}
 	var randomID [16]byte
@@ -351,6 +437,29 @@ func publishProduct(w http.ResponseWriter, r *http.Request, s productService) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+
+func unpublishProduct(w http.ResponseWriter, r *http.Request, s productService) {
+	item, err := s.Unpublish(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": item})
+}
+
+func listProductHistory(w http.ResponseWriter, r *http.Request, s productService) {
+	limit, err := queryInt(r.URL.Query().Get("limit"), 50)
+	if err != nil || limit < 1 || limit > 200 {
+		writeError(w, http.StatusBadRequest, "invalid_query", "limit must be between 1 and 200", requestIDFromContext(r.Context()))
+		return
+	}
+	items, err := s.ListHistory(r.Context(), r.PathValue("id"), limit)
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
 }
 
 func listProductVariants(w http.ResponseWriter, r *http.Request, s productService) {

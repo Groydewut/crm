@@ -1,8 +1,23 @@
-
+# Environment variables and credentials
 .env
 .env.*
 !.env.example
+backend/.env
+backend/.env.*
+!backend/.env.example
+
+# Local media and build artifacts
+backend/uploads/
+/uploads/
 /bin/
-/tmp/
-/vendor/
+/dist/
+/build/
 *.test
+*.out
+coverage*.txt
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/color"
+	"image/png"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +18,8 @@ import (
 	"business-management/internal/catalog"
 )
 
+var _ productService = (*fakeProductService)(nil)
+
 type fakeProductService struct {
 	created           catalog.CreateInput
 	updated           catalog.UpdateInput
@@ -25,6 +30,8 @@ type fakeProductService struct {
 	published         bool
 	publishErr        error
 	createdImage      catalog.CreateImageInput
+	images            []catalog.ProductImage
+	deletedImage      bool
 }
 
 func (f *fakeProductService) List(_ context.Context, filter catalog.ListFilter) (catalog.ListResult, error) {
@@ -100,12 +107,18 @@ func (f *fakeProductService) Publish(_ context.Context, id string) (catalog.Prod
 	f.published = true
 	return catalog.Product{ID: id, Status: "published"}, nil
 }
+func (f *fakeProductService) Unpublish(_ context.Context, id string) (catalog.Product, error) {
+	return catalog.Product{ID: id, Status: "draft"}, nil
+}
+func (f *fakeProductService) ListHistory(context.Context, string, int) ([]catalog.ProductHistoryEntry, error) {
+	return []catalog.ProductHistoryEntry{}, nil
+}
 func (f *fakeProductService) ArchiveProduct(context.Context, string) error { return nil }
 func (f *fakeProductService) SetCategories(_ context.Context, id string, in catalog.SetCategoriesInput) (catalog.Product, error) {
 	return catalog.Product{ID: id}, nil
 }
 func (f *fakeProductService) ListImages(context.Context, string) ([]catalog.ProductImage, error) {
-	return []catalog.ProductImage{}, nil
+	return f.images, nil
 }
 func (f *fakeProductService) CreateImage(_ context.Context, id string, in catalog.CreateImageInput) (catalog.ProductImage, error) {
 	f.createdImage = in
@@ -114,7 +127,10 @@ func (f *fakeProductService) CreateImage(_ context.Context, id string, in catalo
 func (f *fakeProductService) UpdateImage(_ context.Context, id, imageID string, in catalog.UpdateImageInput) (catalog.ProductImage, error) {
 	return catalog.ProductImage{ProductID: id, ID: imageID}, nil
 }
-func (f *fakeProductService) DeleteImage(context.Context, string, string) error { return nil }
+func (f *fakeProductService) DeleteImage(context.Context, string, string) error {
+	f.deletedImage = true
+	return nil
+}
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
 	mux := http.NewServeMux()
@@ -261,6 +277,95 @@ func TestCreateProductImageReturnsCreated(t *testing.T) {
 		t.Fatalf("status=%d body=%s", r.Code, r.Body.String())
 	}
 }
+func TestUploadProductImageRejectsFakePNGSignature(t *testing.T) {
+	mediaDir := t.TempDir()
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{}, mediaDir)
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "fake.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = part.Write([]byte("\x89PNG\r\n\x1a\nnot-a-real-png"))
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/images", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	files, err := filepath.Glob(filepath.Join(mediaDir, "products", "*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 0 {
+		t.Fatalf("invalid image was stored: %v", files)
+	}
+}
+
+func TestUpdateAndDeleteProductImageRoutes(t *testing.T) {
+	service := &fakeProductService{images: []catalog.ProductImage{{ID: "image-1", ImageURL: "/media/products/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png"}}}
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, service)
+	update := httptest.NewRecorder()
+	updateReq := httptest.NewRequest(http.MethodPatch, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/images/image-1", strings.NewReader(`{"sort_order":2}`))
+	mux.ServeHTTP(update, updateReq)
+	if update.Code != http.StatusOK {
+		t.Fatalf("PATCH status=%d body=%s", update.Code, update.Body.String())
+	}
+	delete := httptest.NewRecorder()
+	deleteReq := httptest.NewRequest(http.MethodDelete, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/images/image-1", nil)
+	mux.ServeHTTP(delete, deleteReq)
+	if delete.Code != http.StatusNoContent || !service.deletedImage {
+		t.Fatalf("DELETE status=%d deleted=%v body=%s", delete.Code, service.deletedImage, delete.Body.String())
+	}
+}
+
+func TestProductMediaStaticRouteServesStoredFile(t *testing.T) {
+	mediaDir := t.TempDir()
+	productDir := filepath.Join(mediaDir, "products")
+	if err := os.MkdirAll(productDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("static-media-test")
+	if err := os.WriteFile(filepath.Join(productDir, "image.png"), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /media/", http.StripPrefix("/media/", http.FileServer(http.Dir(mediaDir))))
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/media/products/image.png", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != string(content) {
+		t.Fatalf("GET status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnpublishProductReturnsDraft(t *testing.T) {
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/unpublish", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"draft"`) {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestProductHistoryRouteReturnsEntries(t *testing.T) {
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/history?limit=20", nil)
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestArchiveProductReturnsNoContent(t *testing.T) {
 	mux := http.NewServeMux()
 	registerProductRoutes(mux, &fakeProductService{})
@@ -283,7 +388,9 @@ func TestUploadProductImageStoresImageFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = part.Write([]byte("\x89PNG\r\n\x1a\nimage-data")); err != nil {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	if err = png.Encode(part, img); err != nil {
 		t.Fatal(err)
 	}
 	_ = writer.WriteField("alt_text", "Test image")

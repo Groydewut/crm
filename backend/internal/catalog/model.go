@@ -35,6 +35,17 @@ type Product struct {
 	Variants    []Variant         `json:"variants,omitempty"`
 }
 
+type ProductHistoryEntry struct {
+	ID         string          `json:"id"`
+	ProductID  string          `json:"product_id"`
+	EventType  string          `json:"event_type"`
+	EntityType string          `json:"entity_type"`
+	EntityID   string          `json:"entity_id"`
+	OldData    json.RawMessage `json:"old_data,omitempty"`
+	NewData    json.RawMessage `json:"new_data,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+}
+
 type ProductImage struct {
 	ID        string    `json:"id"`
 	ProductID string    `json:"product_id"`

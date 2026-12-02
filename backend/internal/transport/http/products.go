@@ -27,6 +27,9 @@ type productService interface {
 	CreateOptionValue(context.Context, string, string, catalog.CreateOptionValueInput) (catalog.ProductOptionValue, error)
 	UpdateOptionValue(context.Context, string, string, string, catalog.UpdateOptionValueInput) (catalog.ProductOptionValue, error)
 	ArchiveOptionValue(context.Context, string, string, string) error
+	ListVariantOptions(context.Context, string, string) ([]catalog.VariantOption, error)
+	SetVariantOption(context.Context, string, string, catalog.SetVariantOptionInput) error
+	RemoveVariantOption(context.Context, string, string, string) error
 }
 
 func registerProductRoutes(mux *http.ServeMux, service productService) {
@@ -38,6 +41,9 @@ func registerProductRoutes(mux *http.ServeMux, service productService) {
 	mux.HandleFunc("POST /api/v1/products/{id}/variants", func(w http.ResponseWriter, r *http.Request) { createProductVariant(w, r, service) })
 	mux.HandleFunc("PATCH /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { updateProductVariant(w, r, service) })
 	mux.HandleFunc("DELETE /api/v1/products/{id}/variants/{variantId}", func(w http.ResponseWriter, r *http.Request) { archiveProductVariant(w, r, service) })
+	mux.HandleFunc("GET /api/v1/products/{id}/variants/{variantId}/options", func(w http.ResponseWriter, r *http.Request) { listVariantOptions(w, r, service) })
+	mux.HandleFunc("PUT /api/v1/products/{id}/variants/{variantId}/options", func(w http.ResponseWriter, r *http.Request) { setVariantOption(w, r, service) })
+	mux.HandleFunc("DELETE /api/v1/products/{id}/variants/{variantId}/options/{optionId}", func(w http.ResponseWriter, r *http.Request) { removeVariantOption(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}/options", func(w http.ResponseWriter, r *http.Request) { listProductOptions(w, r, service) })
 	mux.HandleFunc("POST /api/v1/products/{id}/options", func(w http.ResponseWriter, r *http.Request) { createProductOption(w, r, service) })
 	mux.HandleFunc("GET /api/v1/products/{id}/options/{optionId}", func(w http.ResponseWriter, r *http.Request) { getProductOption(w, r, service) })
@@ -254,6 +260,36 @@ func updateProductOptionValue(w http.ResponseWriter, r *http.Request, s productS
 }
 func archiveProductOptionValue(w http.ResponseWriter, r *http.Request, s productService) {
 	if err := s.ArchiveOptionValue(r.Context(), r.PathValue("id"), r.PathValue("optionId"), r.PathValue("valueId")); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func listVariantOptions(w http.ResponseWriter, r *http.Request, s productService) {
+	items, err := s.ListVariantOptions(r.Context(), r.PathValue("id"), r.PathValue("variantId"))
+	if err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"data": items})
+}
+
+func setVariantOption(w http.ResponseWriter, r *http.Request, s productService) {
+	var input catalog.SetVariantOptionInput
+	if err := decodeJSON(w, r, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", err.Error(), requestIDFromContext(r.Context()))
+		return
+	}
+	if err := s.SetVariantOption(r.Context(), r.PathValue("id"), r.PathValue("variantId"), input); err != nil {
+		writeProductError(w, err, r)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func removeVariantOption(w http.ResponseWriter, r *http.Request, s productService) {
+	if err := s.RemoveVariantOption(r.Context(), r.PathValue("id"), r.PathValue("variantId"), r.PathValue("optionId")); err != nil {
 		writeProductError(w, err, r)
 		return
 	}

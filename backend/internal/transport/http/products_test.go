@@ -72,6 +72,15 @@ func (f *fakeProductService) UpdateOptionValue(context.Context, string, string, 
 func (f *fakeProductService) ArchiveOptionValue(context.Context, string, string, string) error {
 	return nil
 }
+func (f *fakeProductService) ListVariantOptions(context.Context, string, string) ([]catalog.VariantOption, error) {
+	return []catalog.VariantOption{}, nil
+}
+func (f *fakeProductService) SetVariantOption(context.Context, string, string, catalog.SetVariantOptionInput) error {
+	return nil
+}
+func (f *fakeProductService) RemoveVariantOption(context.Context, string, string, string) error {
+	return nil
+}
 
 func TestCreateProductRejectsUnknownJSONFields(t *testing.T) {
 	mux := http.NewServeMux()
@@ -135,6 +144,17 @@ func TestCreateProductOptionReturnsCreated(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/options", strings.NewReader(`{"name":"Материал","is_required":true}`))
 	mux.ServeHTTP(r, req)
 	if r.Code != http.StatusCreated {
+		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
+	}
+}
+
+func TestPutVariantOptionReturnsNoContent(t *testing.T) {
+	mux := http.NewServeMux()
+	registerProductRoutes(mux, &fakeProductService{})
+	r := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/products/123e4567-e89b-12d3-a456-426614174000/variants/123e4567-e89b-12d3-a456-426614174001/options", strings.NewReader(`{"option_id":"123e4567-e89b-12d3-a456-426614174002","value_id":"123e4567-e89b-12d3-a456-426614174003"}`))
+	mux.ServeHTTP(r, req)
+	if r.Code != http.StatusNoContent {
 		t.Fatalf("status=%d, body=%s", r.Code, r.Body.String())
 	}
 }

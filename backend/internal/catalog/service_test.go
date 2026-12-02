@@ -67,6 +67,13 @@ func (m *memoryStore) UpdateOptionValue(context.Context, string, string, string,
 	return ProductOptionValue{}, nil
 }
 func (m *memoryStore) ArchiveOptionValue(context.Context, string, string, string) error { return nil }
+func (m *memoryStore) ListVariantOptions(context.Context, string, string) ([]VariantOption, error) {
+	return nil, nil
+}
+func (m *memoryStore) SetVariantOption(context.Context, string, string, SetVariantOptionInput) error {
+	return nil
+}
+func (m *memoryStore) RemoveVariantOption(context.Context, string, string, string) error { return nil }
 
 func TestCreateNormalizesAndPassesValidInput(t *testing.T) {
 	store := &memoryStore{}
@@ -226,5 +233,13 @@ func TestCreateOptionValueNormalizesValue(t *testing.T) {
 	}
 	if store.optionValueInput.Value != "Фанера 3 мм" {
 		t.Fatalf("value was not normalized: %q", store.optionValueInput.Value)
+	}
+}
+
+func TestSetVariantOptionRejectsInvalidIDs(t *testing.T) {
+	store := &memoryStore{}
+	err := NewService(store).SetVariantOption(context.Background(), "bad", "123e4567-e89b-12d3-a456-426614174000", SetVariantOptionInput{OptionID: "123e4567-e89b-12d3-a456-426614174000", ValueID: "123e4567-e89b-12d3-a456-426614174000"})
+	if !errors.Is(err, ErrInvalid) {
+		t.Fatalf("error=%v, want ErrInvalid", err)
 	}
 }

@@ -32,6 +32,9 @@ type Store interface {
 	CreateOptionValue(context.Context, string, string, CreateOptionValueInput) (ProductOptionValue, error)
 	UpdateOptionValue(context.Context, string, string, string, UpdateOptionValueInput) (ProductOptionValue, error)
 	ArchiveOptionValue(context.Context, string, string, string) error
+	ListVariantOptions(context.Context, string, string) ([]VariantOption, error)
+	SetVariantOption(context.Context, string, string, SetVariantOptionInput) error
+	RemoveVariantOption(context.Context, string, string, string) error
 }
 
 type Service struct{ store Store }
@@ -390,4 +393,25 @@ func (s *Service) ArchiveOptionValue(ctx context.Context, productID, optionID, v
 		return fmt.Errorf("%w: product, option and value ids must be UUIDs", ErrInvalid)
 	}
 	return s.store.ArchiveOptionValue(ctx, productID, optionID, valueID)
+}
+
+func (s *Service) ListVariantOptions(ctx context.Context, productID, variantID string) ([]VariantOption, error) {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(variantID) {
+		return nil, fmt.Errorf("%w: product and variant ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.ListVariantOptions(ctx, productID, variantID)
+}
+
+func (s *Service) SetVariantOption(ctx context.Context, productID, variantID string, in SetVariantOptionInput) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(variantID) || !catalogUUIDPattern.MatchString(in.OptionID) || !catalogUUIDPattern.MatchString(in.ValueID) {
+		return fmt.Errorf("%w: product, variant, option and value ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.SetVariantOption(ctx, productID, variantID, in)
+}
+
+func (s *Service) RemoveVariantOption(ctx context.Context, productID, variantID, optionID string) error {
+	if !catalogUUIDPattern.MatchString(productID) || !catalogUUIDPattern.MatchString(variantID) || !catalogUUIDPattern.MatchString(optionID) {
+		return fmt.Errorf("%w: product, variant and option ids must be UUIDs", ErrInvalid)
+	}
+	return s.store.RemoveVariantOption(ctx, productID, variantID, optionID)
 }

@@ -168,3 +168,17 @@ type UpdateOptionValueInput struct {
 	Value     *string `json:"value"`
 	SortOrder *int    `json:"sort_order"`
 }
+
+// VariantOption is a characteristic value assigned to a specific product variant.
+type VariantOption struct {
+	OptionID   string `json:"option_id"`
+	OptionName string `json:"option_name"`
+	ValueID    string `json:"value_id"`
+	Value      string `json:"value"`
+	SortOrder  int    `json:"sort_order"`
+}
+
+type SetVariantOptionInput struct {
+	OptionID string `json:"option_id"`
+	ValueID  string `json:"value_id"`
+}

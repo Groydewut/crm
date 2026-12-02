@@ -747,3 +747,141 @@ func mapOptionDBError(err error) error {
 	}
 	return mapProductDBError(err)
 }
+
+func (r *Repository) ListVariantOptions(ctx context.Context, productID, variantID string) ([]VariantOption, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var exists bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM product_variants WHERE product_id=$1 AND id=$2)`, productID, variantID).Scan(&exists); err != nil {
+		return nil, fmt.Errorf("check variant before listing its options: %w", err)
+	}
+	if !exists {
+		return nil, ErrVariantNotFound
+	}
+	rows, err := r.pool.Query(ctx, `
+		SELECT po.id,po.name,pov.id,pov.value,po.sort_order
+		FROM product_variant_options pvo
+		JOIN product_options po ON po.id=pvo.option_id
+		JOIN product_option_values pov ON pov.id=pvo.option_value_id AND pov.option_id=po.id
+		WHERE pvo.product_id=$1 AND pvo.variant_id=$2
+		ORDER BY po.sort_order,po.name`, productID, variantID)
+	if err != nil {
+		return nil, fmt.Errorf("list variant options: %w", err)
+	}
+	defer rows.Close()
+	items := make([]VariantOption, 0)
+	for rows.Next() {
+		var item VariantOption
+		if err := rows.Scan(&item.OptionID, &item.OptionName, &item.ValueID, &item.Value, &item.SortOrder); err != nil {
+			return nil, fmt.Errorf("scan variant option: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate variant options: %w", err)
+	}
+	return items, nil
+}
+
+func (r *Repository) SetVariantOption(ctx context.Context, productID, variantID string, in SetVariantOptionInput) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin variant option assignment: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	// Consistent lock order: product -> variant -> option/value.
+	var productExists bool
+	if err := tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&productExists); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product before assigning variant option: %w", err)
+	}
+	var variantActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&variantActive); errors.Is(err, pgx.ErrNoRows) {
+		return ErrVariantNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock variant before assigning option: %w", err)
+	}
+	if !variantActive {
+		return fmt.Errorf("%w: archived variants cannot be changed", ErrConflict)
+	}
+
+	var optionActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_options WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, in.OptionID).Scan(&optionActive); errors.Is(err, pgx.ErrNoRows) {
+		return ErrOptionNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product option: %w", err)
+	}
+	if !optionActive {
+		return fmt.Errorf("%w: archived characteristics cannot be assigned to variants", ErrConflict)
+	}
+
+	var valueActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_option_values WHERE option_id=$1 AND id=$2 FOR UPDATE`, in.OptionID, in.ValueID).Scan(&valueActive); errors.Is(err, pgx.ErrNoRows) {
+		return ErrOptionValueNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product option value: %w", err)
+	}
+	if !valueActive {
+		return fmt.Errorf("%w: archived characteristic values cannot be assigned to variants", ErrConflict)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO product_variant_options(product_id,variant_id,option_id,option_value_id)
+		VALUES($1,$2,$3,$4)
+		ON CONFLICT (variant_id,option_id)
+		DO UPDATE SET option_value_id=EXCLUDED.option_value_id`, productID, variantID, in.OptionID, in.ValueID); err != nil {
+		return mapOptionDBError(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit variant option assignment: %w", mapOptionDBError(err))
+	}
+	return nil
+}
+
+func (r *Repository) RemoveVariantOption(ctx context.Context, productID, variantID, optionID string) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin variant option removal: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var productExists bool
+	if err := tx.QueryRow(ctx, `SELECT TRUE FROM products WHERE id=$1 FOR UPDATE`, productID).Scan(&productExists); errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock product before removing variant option: %w", err)
+	}
+	var variantActive bool
+	if err := tx.QueryRow(ctx, `SELECT is_active FROM product_variants WHERE product_id=$1 AND id=$2 FOR UPDATE`, productID, variantID).Scan(&variantActive); errors.Is(err, pgx.ErrNoRows) {
+		return ErrVariantNotFound
+	} else if err != nil {
+		return fmt.Errorf("lock variant before removing option: %w", err)
+	}
+	if !variantActive {
+		return fmt.Errorf("%w: archived variants cannot be changed", ErrConflict)
+	}
+	var optionExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM product_options WHERE product_id=$1 AND id=$2)`, productID, optionID).Scan(&optionExists); err != nil {
+		return fmt.Errorf("check option before removing variant assignment: %w", err)
+	}
+	if !optionExists {
+		return ErrOptionNotFound
+	}
+	result, err := tx.Exec(ctx, `DELETE FROM product_variant_options WHERE product_id=$1 AND variant_id=$2 AND option_id=$3`, productID, variantID, optionID)
+	if err != nil {
+		return mapOptionDBError(err)
+	}
+	if result.RowsAffected() == 0 {
+		return fmt.Errorf("%w: characteristic is not assigned to this variant", ErrConflict)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit variant option removal: %w", mapOptionDBError(err))
+	}
+	return nil
+}

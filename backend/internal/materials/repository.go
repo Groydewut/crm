@@ -539,7 +539,7 @@ func mapDBError(err error) error {
 		switch pgErr.Code {
 		case "23505":
 			return fmt.Errorf("%w: duplicate name or relationship", ErrConflict)
-		case "23503":
+		case "23503", "23001":
 			return fmt.Errorf("%w: referenced record does not exist or is still in use", ErrConflict)
 		case "23514", "22P02", "22003":
 			return fmt.Errorf("%w: database constraint: %s", ErrInvalid, pgErr.Message)
